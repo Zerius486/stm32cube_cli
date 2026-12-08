@@ -1,0 +1,222 @@
+# `stm32.toml` 配置参考 (`Config Reference`)
+
+`stm32.toml` 采用严格校验模式（`extra="forbid"`），未知字段或非法引脚格式会在 `stm32 gen` 前立即报错。
+
+---
+
+## 1. `[project]`
+
+```toml
+[project]
+name = "my_robot"
+mcu = "STM32H723ZG"
+c_standard = "11"
+cpp = false
+# hal_version = "v1.11.7"
+# cmsis_version = "v5.9.0_20250520"
+# extra_hal_modules = ["IWDG", "RNG"]
+```
+
+| 字段 | 类型 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `name` | `str` | 必填 | CMake 工程名与输出 `.elf/.bin/.hex` 文件名 |
+| `mcu` | `str` | 必填 | 目标型号（如 `STM32H723ZG`、`STM32F407VG`、`STM32F103C8`） |
+| `c_standard` | `str` | `"11"` | C 语言标准 |
+| `cpp` | `bool` | `false` | 是否启用 C++ 支持（`src/main.cpp`） |
+| `hal_version` | `str \| null` | `null` | 锁定 `cmsis-device` 与 `hal-driver` Git Tag（默认自动解析最新 Tag） |
+| `cmsis_version` | `str \| null` | `null` | 锁定 `cmsis-core` Tag（默认 `v5.9.0_20250520`） |
+| `extra_hal_modules` | `list[str]` | `[]` | 额外启用的 HAL 模块（如 `["IWDG", "CRC"]`） |
+
+---
+
+## 2. `[clock]`
+
+```toml
+[clock]
+source = "hse"          # "hse" | "hsi"
+hse_hz = 25000000
+sysclk_hz = 550000000
+pwr_supply = "ldo"      # "ldo" | "smps"（STM32H7 电源配置）
+```
+
+支持自动 PLL 求解的系列与默认目标频率：
+- **STM32H7**：H72x/H73x 默认 `550 MHz`（HCLK `275 MHz`），H7Ax/H7Bx 默认 `280 MHz`，H74x/H75x 默认 `480 MHz`（HCLK `240 MHz`）。
+- **STM32F4**：F405/F407/F417 默认 `168 MHz`，F42x/F43x/F446 默认 `180 MHz`，F401 `84 MHz`，F411 `100 MHz`。
+- **STM32G4**：默认 `170 MHz`。
+- **STM32F1**：HSE 模式默认 `72 MHz`，HSI 模式上限 `64 MHz`。
+- **其他系列**：回落到基础 HSI 默认时钟配置。
+
+可选手工覆盖字段：`pllm`、`plln`、`pllp`、`pllq`、`pllr`、`ahb_div`、`apb1_div`、`apb2_div`、`flash_latency`。
+
+---
+
+## 3. `[hal]`
+
+用于对接 FreeRTOS 等 RTOS 或替换 HAL 1ms 滴答定时器：
+
+```toml
+[hal]
+timebase = "TIM6"
+timebase_irq_priority = 15
+rtos = "freertos"       # "none" | "freertos"
+```
+
+- 当 `timebase` 不为 `"SysTick"` 时：自动生成 `generated/hal_timebase_tim.c`、启用 HAL `TIM` 驱动并设置 `TICK_INT_PRIORITY`。该定时器不能与 `[peripherals.tim]` 中的实例重复。
+- 当 `rtos = "freertos"` 时：`generated/stm32_it.c` 不生成 `SVC_Handler`、`PendSV_Handler` 与 `SysTick_Handler`，完全交由 FreeRTOS `port.c` 接管。
+
+---
+
+## 4. `[linker]`
+
+用于切换主 RAM（如 H7 从 `DTCM` 切换到 `AXISRAM`）、合并自定义内存区域与声明自定义链接段：
+
+```toml
+[linker]
+primary_ram = "AXISRAM"
+
+[linker.regions.RAM_D2]
+origin = 0x30000000
+size = 32768
+kind = "ram"            # "ram" | "flash"
+
+[linker.sections.dma_buffer]
+region = "RAM_D2"
+align = 32
+noload = true
+```
+
+- 自定义 `[linker.regions.<NAME>]` 会自动替代落入其地址范围的芯片子区间（如 `RAM_D2` 自动合并 `SRAM1` + `SRAM2`）。
+- `[linker.sections.<NAME>]` 会生成 `.NAME` 输出段及起止符号 `_sNAME` / `_eNAME`。
+
+---
+
+## 5. `[peripherals.*]` 与 DMA 配置
+
+### 5.1 GPIO / EXTI (`[peripherals.gpio.<name>]`)
+
+```toml
+[peripherals.gpio.led]
+pin = "PC13"
+mode = "output_pp"      # output_pp | output_od | input | exti_rising | exti_falling | exti_both
+pull = "none"           # none | up | down
+speed = "low"           # low | medium | high | very_high
+initial = "low"         # low | high（输出模式在 HAL_GPIO_Init 前先写电平）
+label = "LED_STATUS"    # 可选；生成 LED_STATUS_Pin 与 LED_STATUS_GPIO_Port 宏
+```
+
+### 5.2 UART / USART (`[peripherals.uart.<INSTANCE>]`)
+
+```toml
+[peripherals.uart.UART5]
+baud = 100000
+mode = "rx"             # tx_rx | rx | tx
+rx = "PD2"
+word_length = 9         # 8 | 9
+stop_bits = 2           # 1 | 2
+parity = "even"         # none | even | odd
+irq = true
+irq_priority = 5
+
+[peripherals.uart.UART5.dma.rx]
+stream = "DMA1_Stream4" # 可省略，省略时自动分配空闲 Stream/Channel
+mode = "circular"       # normal | circular
+priority = "low"        # low | medium | high | very_high
+data_width = "byte"     # byte | halfword | word
+fifo = false            # H7 / F4 DMA FIFO 开关
+fifo_threshold = "full" # 1quarter | half | 3quarters | full
+irq = true
+irq_priority = 5
+```
+
+### 5.3 SPI (`[peripherals.spi.<INSTANCE>]`)
+
+```toml
+[peripherals.spi.SPI2]
+mode = "master"         # master | slave
+sck = "PB13"
+miso = "PB14"
+mosi = "PB15"
+prescaler = 8           # 2 | 4 | 8 | 16 | 32 | 64 | 128 | 256
+cpol = "high"           # low | high
+cpha = "2edge"          # 1edge | 2edge
+data_size = 8           # 8 | 16
+irq = false
+
+[peripherals.spi.SPI2.dma.rx]
+stream = "DMA2_Stream3"
+fifo = true
+```
+
+### 5.4 I2C (`[peripherals.i2c.<INSTANCE>]`)
+
+```toml
+[peripherals.i2c.I2C1]
+scl = "PB6"
+sda = "PB7"
+speed_hz = 400000
+# timing = 0x00B03FDB   # H7/G4 (I2C v2) 可显式指定 Timing 寄存器值
+irq = false
+# 支持 .dma.rx / .dma.tx
+```
+
+### 5.5 TIM / PWM (`[peripherals.tim.<INSTANCE>]`)
+
+```toml
+[peripherals.tim.TIM3]
+prescaler = 239
+period = 9999
+channels = { 4 = "PB1" } # 无 channels 时生成 HAL_TIM_Base_Init，有 channels 时生成 PWM
+irq = false
+```
+
+### 5.6 CAN / FDCAN (`[peripherals.can.<INSTANCE>]`)
+
+```toml
+[peripherals.can.FDCAN1]
+tx = "PD1"
+rx = "PD0"
+baud = 1000000
+# prescaler = 3         # 可选显式位时序覆盖
+# seg1 = 29
+# seg2 = 10
+# sjw = 10
+irq = true
+```
+
+### 5.7 ADC (`[peripherals.adc.<INSTANCE>]`)
+
+```toml
+[peripherals.adc.ADC1]
+resolution = 12         # 12 | 10 | 8 | 6
+channels = { 0 = "PA0", 1 = "PA1" }
+
+[peripherals.adc.ADC1.dma]
+mode = "circular"
+```
+
+---
+
+## 6. `[build]` / `[flash]` / `[monitor]`
+
+```toml
+[build]
+preset = "Debug"
+extra_cflags = []
+extra_defines = []
+use_printf_float = false
+heap_size = 0x400
+stack_size = 0x1000
+
+[flash]
+backend = "auto"        # auto | probe-rs | openocd | pyocd | dfu | uart
+probe = "auto"          # auto | cmsis-dap | stlink | jlink
+speed_khz = 4000
+address = 0x08000000
+# port = "/dev/ttyUSB0"
+baud = 115200
+
+[monitor]
+port = "auto"
+baud = 115200
+timestamp = false
+```
