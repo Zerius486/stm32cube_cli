@@ -1,0 +1,107 @@
+"""Tests for chip_db JSON parsing, MCU normalization, pin AF lookup, and conflict checks."""
+
+import pytest
+
+from stm32cube_cli.chip_db import (
+    ChipInfo,
+    MemoryRegion,
+    PeripheralInfo,
+    PinMuxOption,
+    normalize_mcu_name,
+    parse_chip_json,
+    validate_pins,
+)
+from stm32cube_cli.config import Stm32Config
+
+
+def _sample_chip() -> ChipInfo:
+    raw = {
+        "name": "STM32H723ZG",
+        "family": "STM32H7",
+        "line": "STM32H723/733",
+        "packages": [{"name": "LQFP144"}],
+        "memory": [
+            [
+                {"name": "ITCM", "kind": "ram", "address": 0x00000000, "size": 65536},
+                {"name": "BANK_1", "kind": "flash", "address": 0x08000000, "size": 1048576},
+                {"name": "DTCM", "kind": "ram", "address": 0x20000000, "size": 131072},
+                {"name": "AXISRAM", "kind": "ram", "address": 0x24000000, "size": 327680},
+            ]
+        ],
+        "cores": [
+            {
+                "name": "cm7",
+                "interrupts": [{"name": "USART1", "number": 37}, {"name": "EXTI15_10", "number": 40}],
+                "peripherals": [
+                    {
+                        "name": "USART1",
+                        "address": 0x40011000,
+                        "registers": {"kind": "usart", "version": "v4", "block": "USART"},
+                        "rcc": {"enable": {"register": "APB2ENR", "field": "USART1EN"}},
+                        "pins": [
+                            {"pin": "PA9", "signal": "TX", "af": 7},
+                            {"pin": "PA10", "signal": "RX", "af": 7},
+                        ],
+                        "interrupts": [{"signal": "GLOBAL", "interrupt": "USART1"}],
+                    }
+                ],
+            }
+        ],
+    }
+    return parse_chip_json(raw)
+
+
+def test_normalize_mcu_name() -> None:
+    assert normalize_mcu_name("stm32h723zgt6") == "STM32H723ZG"
+    assert normalize_mcu_name("STM32F407VGTx") == "STM32F407VG"
+
+
+def test_chip_memory_and_flags() -> None:
+    chip = _sample_chip()
+    assert chip.series == "h7"
+    assert chip.primary_flash == MemoryRegion("FLASH", "flash", 0x08000000, 1048576)
+    assert chip.primary_ram.address == 0x20000000
+    assert chip.primary_ram.size == 131072
+    assert [r.name for r in chip.extra_ram_regions] == ["ITCM", "AXISRAM"]
+    assert "-mfpu=fpv5-d16" in chip.gcc_cpu_flags
+
+
+def test_contiguous_flash_merging() -> None:
+    chip = ChipInfo(
+        name="STM32F407VG",
+        family="STM32F4",
+        line="STM32F407",
+        core_name="cm4",
+        memory_regions=[
+            MemoryRegion("BANK_1_REGION_1", "flash", 0x08000000, 65536),
+            MemoryRegion("BANK_1_REGION_2", "flash", 0x08010000, 65536),
+            MemoryRegion("BANK_1_REGION_3", "flash", 0x08020000, 917504),
+            MemoryRegion("OTP", "flash", 0x1FFF7800, 528),
+            MemoryRegion("SRAM", "ram", 0x20000000, 114688),
+            MemoryRegion("SRAM2", "ram", 0x2001C000, 16384),
+        ],
+        peripherals={},
+        interrupts={},
+    )
+    assert chip.primary_flash.size == 1048576
+    assert chip.primary_ram.size == 131072
+
+
+def test_pin_af_lookup_and_conflict_detection() -> None:
+    chip = _sample_chip()
+    assert chip.find_pin_af("USART1", "TX", "PA9") == 7
+
+    with pytest.raises(ValueError, match="Valid pins: PA9"):
+        chip.find_pin_af("USART1", "TX", "PB0")
+
+    cfg = Stm32Config.model_validate(
+        {
+            "project": {"name": "demo", "mcu": "STM32H723ZG"},
+            "peripherals": {
+                "gpio": {"led": {"pin": "PA9"}},
+                "uart": {"USART1": {"tx": "PA9", "rx": "PA10"}},
+            },
+        }
+    )
+    with pytest.raises(ValueError, match="Pin conflict on PA9"):
+        validate_pins(chip, cfg)

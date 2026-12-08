@@ -1,0 +1,612 @@
+"""Typer CLI entrypoint for stm32cube_cli (`stm32` / `stm32cube`)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Optional
+
+import typer
+from rich.console import Console
+from rich.progress import BarColumn, DownloadColumn, Progress, TextColumn, TransferSpeedColumn
+from rich.table import Table
+
+from stm32cube_cli import __version__
+from stm32cube_cli.builder import find_elf_artifact, run_build
+from stm32cube_cli.chip_db import get_chip_info, search_chips
+from stm32cube_cli.config import Stm32Config, load_config
+from stm32cube_cli.doctor import check_environment
+from stm32cube_cli.flasher import list_probes, run_debug_session, run_erase, run_flash, run_reset
+from stm32cube_cli.generator import generate_project, init_project
+from stm32cube_cli.ioc_importer import import_ioc_to_dir
+from stm32cube_cli.monitor import run_monitor
+from stm32cube_cli.packs import clean_cached_packs, ensure_series_packs, list_cached_packs
+from stm32cube_cli.paths import find_project_root, find_stm32_toml, get_cache_dir
+from stm32cube_cli.size_analyzer import analyze_elf_size
+
+console = Console()
+err_console = Console(stderr=True)
+
+app = typer.Typer(
+    name="stm32",
+    help="Zero-Cube full-workflow STM32 CLI (codegen, CMake/Ninja build, size, flash, monitor).",
+    no_args_is_help=True,
+    rich_markup_mode="rich",
+)
+
+chip_app = typer.Typer(help="Query STM32 chip metadata, memory map, and pin alternate functions.")
+pack_app = typer.Typer(help="Manage cached ST HAL and CMSIS packs.")
+probe_app = typer.Typer(help="List connected SWD probes, DFU devices, and serial ports.")
+
+app.add_typer(chip_app, name="chip")
+app.add_typer(pack_app, name="pack")
+app.add_typer(probe_app, name="probe")
+
+
+def _fail(msg: str, code: int = 1) -> None:
+    err_console.print(f"[bold red]Error:[/bold red] {msg}")
+    raise typer.Exit(code=code)
+
+
+def _usage_bar(percent: float, width: int = 18) -> str:
+    clamped = max(0.0, min(100.0, percent))
+    filled = round(clamped / 100.0 * width)
+    color = "green" if clamped < 70 else ("yellow" if clamped < 90 else "red")
+    bar = "█" * filled + "░" * (width - filled)
+    return f"[{color}]{bar}[/{color}] {percent:5.1f}%"
+
+
+def _project_context(project_dir: Optional[Path]) -> tuple[Path, Stm32Config | None]:
+    root = project_dir.resolve() if project_dir else find_project_root()
+    toml = find_stm32_toml(root)
+    cfg = load_config(toml) if toml else None
+    return root, cfg
+
+
+@app.callback(invoke_without_command=True)
+def main_callback(
+    version: bool = typer.Option(False, "--version", "-V", help="Show stm32cube_cli version and exit."),
+) -> None:
+    if version:
+        console.print(f"stm32cube_cli {__version__}")
+        raise typer.Exit()
+
+
+@app.command()
+def doctor() -> None:
+    """Check toolchain, build tools, and flasher backends on PATH."""
+    checks = check_environment()
+    table = Table(title="stm32cube_cli Environment Check")
+    table.add_column("Tool", style="bold")
+    table.add_column("Level")
+    table.add_column("Status")
+    table.add_column("Version / Path")
+
+    missing_required = False
+    for c in checks:
+        status = "[green]OK[/green]" if c.found else ("[red]MISSING[/red]" if c.category == "required" else "[dim]not found[/dim]")
+        if not c.found and c.category == "required":
+            missing_required = True
+        info = f"{c.version}\n[dim]{c.path}[/dim]" if c.found else f"[dim]{c.hint}[/dim]"
+        table.add_row(c.name, c.category, status, info)
+
+    console.print(table)
+    console.print(f"[dim]Cache directory: {get_cache_dir()}[/dim]")
+    if missing_required:
+        raise typer.Exit(code=1)
+
+
+@app.command()
+def init(
+    directory: Path = typer.Argument(Path("."), help="Target project directory."),
+    mcu: str = typer.Option(..., "--mcu", "-m", help="Target STM32 MCU (e.g. STM32H723ZG, STM32F407VG)."),
+    name: Optional[str] = typer.Option(None, "--name", "-n", help="Project name (defaults to directory name)."),
+    clock_source: str = typer.Option("hse", "--clock", help="Clock source: hse or hsi."),
+    hse_hz: int = typer.Option(25_000_000, "--hse", help="External crystal frequency in Hz."),
+    sysclk_hz: Optional[int] = typer.Option(None, "--sysclk", help="Target SYSCLK frequency in Hz."),
+    cpp: bool = typer.Option(False, "--cpp", help="Enable C++ support (src/main.cpp)."),
+    force: bool = typer.Option(False, "--force", "-f", help="Overwrite existing scaffold files."),
+) -> None:
+    """Initialize a new zero-Cube STM32 project with stm32.toml and CMake."""
+    target = directory.resolve()
+    proj_name = name or target.name
+    try:
+        written = init_project(
+            target_dir=target,
+            name=proj_name,
+            mcu=mcu,
+            clock_source=clock_source,
+            hse_hz=hse_hz,
+            sysclk_hz=sysclk_hz,
+            cpp=cpp,
+            force=force,
+        )
+    except Exception as exc:
+        _fail(str(exc))
+
+    console.print(f"[green]Initialized STM32 project[/green] [bold]{proj_name}[/bold] ({mcu.upper()}) in {target}")
+    for path in written:
+        console.print(f"  + {path.relative_to(target)}")
+    console.print("\nNext steps:\n  1. Edit `stm32.toml` to configure clocks/peripherals\n  2. Run `stm32 gen && stm32 build`")
+
+
+def _run_gen(project_dir: Optional[Path], refresh_packs: bool) -> None:
+    root = (project_dir or find_project_root()).resolve()
+    try:
+        res = generate_project(root, refresh_packs=refresh_packs)
+    except Exception as exc:
+        _fail(str(exc))
+
+    clk = res.clock
+    console.print(
+        f"[green]Generated BSP[/green] for [bold]{res.chip.name}[/bold] ({res.cmsis_device_macro}) -> {res.output_dir}"
+    )
+    console.print(
+        f"  Clock: SYSCLK={clk.sysclk_hz/1e6:.2f} MHz | HCLK={clk.hclk_hz/1e6:.2f} MHz | "
+        f"PCLK1={clk.pclk1_hz/1e6:.2f} MHz | PCLK2={clk.pclk2_hz/1e6:.2f} MHz"
+    )
+    if clk.is_fallback_hsi:
+        console.print("  [yellow]Note:[/yellow] Using generic HSI fallback clock for this series.")
+    console.print(
+        f"  Packs: cmsis-core={res.packs.cmsis_core_version}, "
+        f"device={res.packs.cmsis_device_version}, hal={res.packs.hal_driver_version}"
+    )
+
+
+@app.command()
+def gen(
+    project_dir: Optional[Path] = typer.Option(None, "--dir", "-C", help="Project directory."),
+    refresh_packs: bool = typer.Option(False, "--refresh-packs", help="Re-download HAL/CMSIS packs."),
+) -> None:
+    """Generate HAL config, linker script, peripheral init C code, and CMake rules into generated/."""
+    _run_gen(project_dir, refresh_packs)
+
+
+@app.command(name="generate", hidden=True)
+def generate_alias(
+    project_dir: Optional[Path] = typer.Option(None, "--dir", "-C", help="Project directory."),
+    refresh_packs: bool = typer.Option(False, "--refresh-packs", help="Re-download HAL/CMSIS packs."),
+) -> None:
+    """Alias for `gen`."""
+    _run_gen(project_dir, refresh_packs)
+
+
+@app.command(name="import-ioc")
+def import_ioc_cmd(
+    ioc_file: Path = typer.Argument(..., help="Path to CubeMX .ioc file."),
+    output: Optional[Path] = typer.Option(None, "--output", "-o", help="Output stm32.toml path (default: ./stm32.toml)."),
+    init_dir: Optional[Path] = typer.Option(None, "--init-dir", "-d", help="Scaffold a full project in DIR with the imported stm32.toml."),
+    force: bool = typer.Option(False, "--force", "-f", help="Overwrite existing files."),
+) -> None:
+    """One-shot migration: convert a CubeMX .ioc file to stm32.toml (and optional project scaffold)."""
+    if not ioc_file.is_file():
+        _fail(f".ioc file not found: {ioc_file}")
+    try:
+        res = import_ioc_to_dir(ioc_file, output_toml=output, init_dir=init_dir, force=force)
+    except Exception as exc:
+        _fail(str(exc))
+
+    s = res.summary
+    dest_label = str(init_dir.resolve()) if init_dir else str((output or Path("stm32.toml")).resolve())
+    console.print(f"[green]Imported[/green] {ioc_file.name} -> [bold]{dest_label}[/bold]")
+    console.print(
+        f"  MCU: {s['mcu']} | Timebase: {s['timebase']} | RTOS: {s['rtos']}\n"
+        f"  GPIO: {s['gpio']} | UART: {s['uart']} | SPI: {s['spi']} | I2C: {s['i2c']} | "
+        f"TIM: {s['tim']} | CAN: {s['can']} | ADC: {s['adc']} | DMA: {s['dma']}"
+    )
+    if res.warnings:
+        warn_table = Table(title="Manual Review Items (Not Auto-Generated)")
+        warn_table.add_column("#", justify="right", style="yellow")
+        warn_table.add_column("Note", style="yellow")
+        for idx, msg in enumerate(res.warnings, 1):
+            warn_table.add_row(str(idx), msg)
+        console.print(warn_table)
+
+
+@app.command()
+def build(
+    preset: Optional[str] = typer.Option(None, "--preset", "-p", help="CMake preset (e.g. Debug, Release)."),
+    release: bool = typer.Option(False, "--release", "-r", help="Shorthand for `--preset Release`."),
+    clean: bool = typer.Option(False, "--clean", "-c", help="Remove build preset directory before configuring."),
+    gen_first: bool = typer.Option(False, "--gen", "-g", help="Run `stm32 gen` before building."),
+    jobs: Optional[int] = typer.Option(None, "--jobs", "-j", help="Parallel build jobs."),
+    project_dir: Optional[Path] = typer.Option(None, "--dir", "-C", help="Project directory."),
+) -> None:
+    """Configure and build firmware with CMake + Ninja."""
+    root = (project_dir or find_project_root()).resolve()
+    chosen_preset = "Release" if release else preset
+    try:
+        res = run_build(root, preset=chosen_preset, clean=clean, jobs=jobs, run_gen=gen_first)
+    except Exception as exc:
+        _fail(str(exc))
+
+    console.print(f"[green]Build succeeded[/green] ({res.preset}): {res.elf_path}")
+    if res.bin_path:
+        console.print(f"  BIN: {res.bin_path}")
+    if res.hex_path:
+        console.print(f"  HEX: {res.hex_path}")
+
+
+@app.command()
+def size(
+    preset: Optional[str] = typer.Option(None, "--preset", "-p", help="CMake preset (Debug/Release)."),
+    elf: Optional[Path] = typer.Option(None, "--elf", help="Explicit path to .elf file."),
+    top: int = typer.Option(10, "--top", "-t", help="Show top N largest symbols (0 to hide)."),
+    by_file: bool = typer.Option(False, "--by-file", help="Aggregate sizes by object file from .map."),
+    project_dir: Optional[Path] = typer.Option(None, "--dir", "-C", help="Project directory."),
+) -> None:
+    """Show Flash/RAM memory usage bars and top symbol sizes."""
+    root, cfg = _project_context(project_dir)
+    effective_preset = preset or (cfg.build.preset if cfg else "Debug")
+    try:
+        elf_path = find_elf_artifact(root, effective_preset, explicit_elf=elf)
+        report = analyze_elf_size(root, elf_path, top_n=top, by_file=by_file)
+    except Exception as exc:
+        _fail(str(exc))
+
+    mem_table = Table(title=f"Memory Usage: {report.elf_path.name}")
+    mem_table.add_column("Region", style="bold")
+    mem_table.add_column("Kind")
+    mem_table.add_column("Origin")
+    mem_table.add_column("Used", justify="right")
+    mem_table.add_column("Total", justify="right")
+    mem_table.add_column("Free", justify="right")
+    mem_table.add_column("Usage")
+
+    for r in report.regions:
+        mem_table.add_row(
+            r.name,
+            r.kind.upper(),
+            f"0x{r.origin:08X}",
+            f"{r.used_bytes:,} B",
+            f"{r.total_bytes:,} B",
+            f"{r.free_bytes:,} B",
+            _usage_bar(r.percent),
+        )
+    console.print(mem_table)
+
+    if report.top_symbols:
+        sym_table = Table(title=f"Top {len(report.top_symbols)} Symbols")
+        sym_table.add_column("Size", justify="right", style="cyan")
+        sym_table.add_column("Type")
+        sym_table.add_column("Symbol")
+        for sym in report.top_symbols:
+            sym_table.add_row(f"{sym.size:,} B", sym.sym_type, sym.name)
+        console.print(sym_table)
+
+    if report.object_totals:
+        obj_table = Table(title="Largest Object Contributions (.map)")
+        obj_table.add_column("Size", justify="right", style="cyan")
+        obj_table.add_column("Object")
+        for obj, sz in report.object_totals:
+            obj_table.add_row(f"{sz:,} B", obj)
+        console.print(obj_table)
+
+
+@app.command()
+def flash(
+    file: Optional[Path] = typer.Option(None, "--file", help="Explicit .elf or .bin firmware path."),
+    preset: Optional[str] = typer.Option(None, "--preset", "-p", help="CMake preset (Debug/Release)."),
+    build_first: bool = typer.Option(False, "--build", "-B", help="Build before flashing."),
+    backend: Optional[str] = typer.Option(None, "--backend", "-b", help="auto, probe-rs, openocd, pyocd, dfu, uart."),
+    probe: Optional[str] = typer.Option(None, "--probe", help="auto, cmsis-dap, stlink, jlink."),
+    chip: Optional[str] = typer.Option(None, "--chip", help="Target MCU (overrides stm32.toml)."),
+    speed_khz: Optional[int] = typer.Option(None, "--speed", help="SWD clock in kHz."),
+    address: Optional[str] = typer.Option(None, "--address", help="Flash start address (hex or int)."),
+    verify: bool = typer.Option(False, "--verify", "-v", help="Verify flash after writing."),
+    port: Optional[str] = typer.Option(None, "--port", help="Serial port for UART ISP (`-b uart`)."),
+    baud: Optional[int] = typer.Option(None, "--baud", help="UART ISP baud rate."),
+    dtr_rts_reset: bool = typer.Option(False, "--dtr-rts", help="Toggle DTR/RTS to enter UART bootloader."),
+    monitor_after: bool = typer.Option(False, "--monitor", "-m", help="Open serial monitor after flashing."),
+    project_dir: Optional[Path] = typer.Option(None, "--dir", "-C", help="Project directory."),
+) -> None:
+    """Flash firmware to STM32 via SWD (probe-rs/openocd/pyocd), USB DFU, or UART ISP."""
+    root, cfg = _project_context(project_dir)
+    effective_preset = preset or (cfg.build.preset if cfg else "Debug")
+
+    if build_first:
+        try:
+            res = run_build(root, preset=effective_preset)
+            artifact = res.elf_path
+        except Exception as exc:
+            _fail(str(exc))
+    else:
+        try:
+            artifact = find_elf_artifact(root, effective_preset, explicit_elf=file)
+        except Exception as exc:
+            _fail(str(exc))
+
+    eff_backend = backend or (cfg.flash.backend if cfg else "auto")
+    eff_probe = probe or (cfg.flash.probe if cfg else "auto")
+    eff_chip = chip or (cfg.project.mcu if cfg else None)
+    eff_speed = speed_khz or (cfg.flash.speed_khz if cfg else 4000)
+    eff_addr = int(address, 0) if address else (cfg.flash.address if cfg else 0x08000000)
+    eff_port = port or (cfg.flash.port if cfg else None)
+    eff_baud = baud or (cfg.flash.baud if cfg else 115200)
+
+    try:
+        if eff_backend == "uart":
+            with Progress(
+                TextColumn("[progress.description]{task.description}"),
+                BarColumn(),
+                DownloadColumn(),
+                TransferSpeedColumn(),
+                console=console,
+            ) as progress:
+                task_id = progress.add_task("UART ISP Flashing", total=None)
+
+                def _cb(done: int, total: int) -> None:
+                    progress.update(task_id, total=total, completed=done)
+
+                used_backend, bl_info = run_flash(
+                    artifact=artifact,
+                    backend=eff_backend,
+                    probe=eff_probe,
+                    mcu=eff_chip,
+                    speed_khz=eff_speed,
+                    address=eff_addr,
+                    verify=verify,
+                    port=eff_port,
+                    baud=eff_baud,
+                    dtr_rts_reset=dtr_rts_reset,
+                    progress_cb=_cb,
+                )
+            if bl_info:
+                console.print(
+                    f"[green]UART ISP complete[/green] (chip ID 0x{bl_info.chip_id:04X}, "
+                    f"bootloader v{bl_info.version >> 4}.{bl_info.version & 0xF})"
+                )
+        else:
+            used_backend, _ = run_flash(
+                artifact=artifact,
+                backend=eff_backend,
+                probe=eff_probe,
+                mcu=eff_chip,
+                speed_khz=eff_speed,
+                address=eff_addr,
+                verify=verify,
+                port=eff_port,
+                baud=eff_baud,
+            )
+            console.print(f"[green]Flashed[/green] {artifact.name} via [bold]{used_backend}[/bold]")
+    except Exception as exc:
+        _fail(str(exc))
+
+    if monitor_after:
+        mon_port = eff_port or (cfg.monitor.port if cfg else "auto")
+        mon_baud = cfg.monitor.baud if cfg else 115200
+        mon_ts = cfg.monitor.timestamp if cfg else False
+        try:
+            run_monitor(port=mon_port, baud=mon_baud, timestamp=mon_ts, on_status=console.print)
+        except Exception as exc:
+            _fail(str(exc))
+
+
+@app.command()
+def reset(
+    backend: Optional[str] = typer.Option(None, "--backend", "-b"),
+    probe: Optional[str] = typer.Option(None, "--probe"),
+    chip: Optional[str] = typer.Option(None, "--chip"),
+    project_dir: Optional[Path] = typer.Option(None, "--dir", "-C"),
+) -> None:
+    """Reset the connected STM32 MCU."""
+    _, cfg = _project_context(project_dir)
+    try:
+        used = run_reset(
+            backend=backend or (cfg.flash.backend if cfg else "auto"),
+            probe=probe or (cfg.flash.probe if cfg else "auto"),
+            mcu=chip or (cfg.project.mcu if cfg else None),
+        )
+        console.print(f"[green]Reset target[/green] via {used}")
+    except Exception as exc:
+        _fail(str(exc))
+
+
+@app.command()
+def erase(
+    backend: Optional[str] = typer.Option(None, "--backend", "-b"),
+    probe: Optional[str] = typer.Option(None, "--probe"),
+    chip: Optional[str] = typer.Option(None, "--chip"),
+    project_dir: Optional[Path] = typer.Option(None, "--dir", "-C"),
+) -> None:
+    """Mass-erase flash on the connected STM32 MCU."""
+    _, cfg = _project_context(project_dir)
+    try:
+        used = run_erase(
+            backend=backend or (cfg.flash.backend if cfg else "auto"),
+            probe=probe or (cfg.flash.probe if cfg else "auto"),
+            mcu=chip or (cfg.project.mcu if cfg else None),
+        )
+        console.print(f"[green]Erased flash[/green] via {used}")
+    except Exception as exc:
+        _fail(str(exc))
+
+
+@app.command()
+def monitor(
+    port: Optional[str] = typer.Option(None, "--port", help="Serial device (e.g. /dev/ttyACM0, COM3, auto)."),
+    baud: Optional[int] = typer.Option(None, "--baud", "-b", help="Baud rate."),
+    timestamp: bool = typer.Option(False, "--timestamp", "-t", help="Prefix lines with timestamps."),
+    hex_mode: bool = typer.Option(False, "--hex", help="Print raw bytes as hex."),
+    no_reconnect: bool = typer.Option(False, "--no-reconnect", help="Exit on disconnect instead of reconnecting."),
+    project_dir: Optional[Path] = typer.Option(None, "--dir", "-C"),
+) -> None:
+    """Open interactive serial monitor."""
+    _, cfg = _project_context(project_dir)
+    eff_port = port or (cfg.monitor.port if cfg else "auto")
+    eff_baud = baud or (cfg.monitor.baud if cfg else 115200)
+    eff_ts = timestamp or (cfg.monitor.timestamp if cfg else False)
+    try:
+        run_monitor(
+            port=eff_port,
+            baud=eff_baud,
+            timestamp=eff_ts,
+            hex_mode=hex_mode,
+            reconnect=not no_reconnect,
+            on_status=console.print,
+        )
+    except Exception as exc:
+        _fail(str(exc))
+
+
+@app.command()
+def debug(
+    preset: Optional[str] = typer.Option(None, "--preset", "-p"),
+    elf: Optional[Path] = typer.Option(None, "--elf"),
+    backend: Optional[str] = typer.Option(None, "--backend", "-b"),
+    probe: Optional[str] = typer.Option(None, "--probe"),
+    chip: Optional[str] = typer.Option(None, "--chip"),
+    port: int = typer.Option(3333, "--port", help="GDB server TCP port."),
+    no_gdb: bool = typer.Option(False, "--no-gdb", help="Only launch GDB server without attaching arm-none-eabi-gdb."),
+    project_dir: Optional[Path] = typer.Option(None, "--dir", "-C"),
+) -> None:
+    """Launch a GDB server and attach arm-none-eabi-gdb."""
+    root, cfg = _project_context(project_dir)
+    effective_preset = preset or (cfg.build.preset if cfg else "Debug")
+    try:
+        elf_path = find_elf_artifact(root, effective_preset, explicit_elf=elf)
+        run_debug_session(
+            elf_path=elf_path,
+            backend=backend or (cfg.flash.backend if cfg else "auto"),
+            probe=probe or (cfg.flash.probe if cfg else "auto"),
+            mcu=chip or (cfg.project.mcu if cfg else None),
+            port=port,
+            no_gdb=no_gdb,
+        )
+    except Exception as exc:
+        _fail(str(exc))
+
+
+@chip_app.command("info")
+def chip_info(
+    mcu: str = typer.Argument(..., help="MCU name (e.g. STM32H723ZG, STM32F407VG)."),
+    refresh: bool = typer.Option(False, "--refresh", help="Refresh cached metadata."),
+) -> None:
+    """Display chip core, memory regions, and peripheral summary."""
+    try:
+        info = get_chip_info(mcu, refresh=refresh)
+    except Exception as exc:
+        _fail(str(exc))
+
+    console.print(f"[bold]{info.name}[/bold] | Family: {info.family} | Line: {info.line} | Core: {info.core_name}")
+    console.print(f"GCC flags: [cyan]{' '.join(info.gcc_cpu_flags)}[/cyan]")
+    if info.packages:
+        console.print(f"Packages: {', '.join(info.packages)}")
+
+    mem_table = Table(title="Memory Regions")
+    mem_table.add_column("Name", style="bold")
+    mem_table.add_column("Kind")
+    mem_table.add_column("Origin")
+    mem_table.add_column("Size", justify="right")
+    for m in info.memory_regions:
+        mem_table.add_row(m.name, m.kind.upper(), f"0x{m.address:08X}", f"{m.size // 1024} KB ({m.size:,} B)")
+    console.print(mem_table)
+    console.print(f"Peripherals ({len(info.peripherals)}): {', '.join(sorted(info.peripherals.keys()))}")
+
+
+@chip_app.command("pins")
+def chip_pins(
+    mcu: str = typer.Argument(..., help="MCU name (e.g. STM32H723ZG)."),
+    periph: str = typer.Argument(..., help="Peripheral name (e.g. USART1, SPI2, FDCAN1, TIM2)."),
+) -> None:
+    """List pin mux & alternate-function options for a peripheral."""
+    try:
+        info = get_chip_info(mcu)
+        p = info.get_peripheral(periph)
+    except Exception as exc:
+        _fail(str(exc))
+
+    table = Table(title=f"{info.name} — {p.name} Pin Mux")
+    table.add_column("Signal", style="bold")
+    table.add_column("Pin", style="cyan")
+    table.add_column("AF")
+    for opt in sorted(p.pins, key=lambda o: (o.signal, o.pin)):
+        table.add_row(opt.signal, opt.pin, f"AF{opt.af}" if opt.af is not None else "-")
+    console.print(table)
+
+
+@chip_app.command("search")
+def chip_search(
+    query: str = typer.Argument(..., help="Substring to match (e.g. H723, F407, G431)."),
+    refresh: bool = typer.Option(False, "--refresh", help="Refresh chip index."),
+) -> None:
+    """Search supported STM32 chip IDs."""
+    try:
+        matches = search_chips(query, refresh=refresh)
+    except Exception as exc:
+        _fail(str(exc))
+
+    if not matches:
+        console.print(f"No chips matching '{query}'.")
+        return
+    for item in matches[:80]:
+        console.print(item)
+    if len(matches) > 80:
+        console.print(f"[dim]... and {len(matches) - 80} more[/dim]")
+
+
+@pack_app.command("list")
+def pack_list() -> None:
+    """List locally cached HAL/CMSIS packs."""
+    packs = list_cached_packs()
+    if not packs:
+        console.print("No packs cached yet. Run `stm32 pack fetch <series>` or `stm32 gen`.")
+        return
+    table = Table(title="Cached ST Packs")
+    table.add_column("Repo", style="bold")
+    table.add_column("Version", style="cyan")
+    table.add_column("Path")
+    for repo, ver, path in packs:
+        table.add_row(repo, ver, str(path))
+    console.print(table)
+
+
+@pack_app.command("fetch")
+def pack_fetch(
+    series: str = typer.Argument(..., help="STM32 series (e.g. h7, f4, g4, f1)."),
+    hal_version: Optional[str] = typer.Option(None, "--hal-version", help="Specific HAL/device tag."),
+    refresh: bool = typer.Option(False, "--refresh", help="Force re-download."),
+) -> None:
+    """Download and cache modular CMSIS + HAL packs for a series."""
+    try:
+        packs = ensure_series_packs(series.lower(), hal_version=hal_version, refresh=refresh)
+    except Exception as exc:
+        _fail(str(exc))
+    console.print(f"[green]Cached packs for STM32{packs.series.upper()}[/green]:")
+    console.print(f"  cmsis-core: {packs.cmsis_core_version}")
+    console.print(f"  cmsis-device-{packs.series}: {packs.cmsis_device_version}")
+    console.print(f"  stm32{packs.series}xx-hal-driver: {packs.hal_driver_version}")
+
+
+@pack_app.command("clean")
+def pack_clean(
+    repo: Optional[str] = typer.Option(None, "--repo", help="Only remove a specific repo directory."),
+) -> None:
+    """Remove cached HAL/CMSIS packs."""
+    count = clean_cached_packs(repo=repo)
+    console.print(f"Removed {count} cached pack repo(s).")
+
+
+@probe_app.command("list")
+def probe_list() -> None:
+    """List connected SWD probes, DFU devices, and serial ports."""
+    summary = list_probes()
+    console.print("[bold]SWD Probes:[/bold]")
+    if summary.swd_probes:
+        for line in summary.swd_probes:
+            console.print(f"  {line}")
+    else:
+        console.print("  [dim]None detected (or probe-rs/pyocd not installed)[/dim]")
+
+    console.print("[bold]DFU Devices:[/bold]")
+    if summary.dfu_devices:
+        for line in summary.dfu_devices:
+            console.print(f"  {line}")
+    else:
+        console.print("  [dim]None detected[/dim]")
+
+    console.print("[bold]Serial Ports:[/bold]")
+    if summary.serial_ports:
+        for dev, desc in summary.serial_ports:
+            console.print(f"  {dev} — {desc}")
+    else:
+        console.print("  [dim]None detected[/dim]")

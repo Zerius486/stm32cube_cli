@@ -1,0 +1,39 @@
+[project]
+name = "{{ name }}"
+mcu = "{{ mcu }}"
+c_standard = "11"
+cpp = {{ "true" if cpp else "false" }}
+
+[clock]
+source = "{{ clock_source }}"
+hse_hz = {{ hse_hz }}
+{% if sysclk_hz %}
+sysclk_hz = {{ sysclk_hz }}
+{% else %}
+# sysclk_hz = 480000000
+{% endif %}
+
+# Example GPIO & peripheral sections:
+# [peripherals.gpio.led]
+# pin = "PA5"
+# mode = "output_pp"
+# initial = "low"
+#
+# [peripherals.uart.USART1]
+# baud = 115200
+# tx = "PA9"
+# rx = "PA10"
+# irq = false
+
+[build]
+preset = "Debug"
+use_printf_float = false
+
+[flash]
+backend = "auto"
+probe = "auto"
+speed_khz = 4000
+
+[monitor]
+port = "auto"
+baud = 115200

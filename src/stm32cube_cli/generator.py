@@ -1,0 +1,887 @@
+"""Code, linker script, HAL config, and CMake generator for stm32cube_cli."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from jinja2 import Environment, PackageLoader
+
+from stm32cube_cli.chip_db import (
+    ChipInfo,
+    MemoryRegion,
+    PeripheralInfo,
+    ResolvedDma,
+    resolve_dma_assignments,
+    validate_pins,
+)
+from stm32cube_cli.clock_solver import ClockSolution, solve_clock
+from stm32cube_cli.config import Stm32Config, load_config
+from stm32cube_cli.packs import (
+    SeriesPacks,
+    ensure_series_packs,
+    parse_startup_irq_handlers,
+    resolve_device_files,
+    resolve_irq_base,
+)
+
+_HAL_MODULE_DEFINE_RE = re.compile(
+    r"^(\s*)(?:/\*\s*)?#define\s+(HAL_[A-Z0-9_]+_MODULE_ENABLED)\b.*$"
+)
+
+
+@dataclass(frozen=True)
+class GenerateResult:
+    output_dir: Path
+    files_written: list[Path]
+    chip: ChipInfo
+    clock: ClockSolution
+    cmsis_device_macro: str
+    packs: SeriesPacks
+
+
+def _jinja_env() -> Environment:
+    return Environment(
+        loader=PackageLoader("stm32cube_cli", "templates"),
+        trim_blocks=True,
+        lstrip_blocks=True,
+        keep_trailing_newline=True,
+    )
+
+
+def _split_pin(pin: str) -> tuple[str, int, str, str]:
+    """Return (port_name, pin_num, port_macro, pin_macro), e.g. ('GPIOA', 5, 'GPIOA', 'GPIO_PIN_5')."""
+    up = pin.strip().upper()
+    port_letter = up[1]
+    pin_num = int(up[2:])
+    return f"GPIO{port_letter}", pin_num, f"GPIO{port_letter}", f"GPIO_PIN_{pin_num}"
+
+
+def _rcc_enable_macro(periph: PeripheralInfo, series: str) -> str:
+    """Derive __HAL_RCC_<UNIT>_CLK_ENABLE() from chip_db rcc metadata or sensible defaults."""
+    enable = periph.rcc.get("enable") or {}
+    field = str(enable.get("field", "")).upper()
+    if field.endswith("EN") and len(field) > 2:
+        unit = field[:-2]
+        # ST HAL uses ADC12 / ADC3 on H7 and ADC12 / ADC345 on G4
+        if series == "h7" and unit == "ADC12":
+            return "__HAL_RCC_ADC12_CLK_ENABLE()"
+        if series == "g4" and unit in ("ADC12", "ADC345"):
+            return f"__HAL_RCC_{unit}_CLK_ENABLE()"
+        return f"__HAL_RCC_{unit}_CLK_ENABLE()"
+
+    name = periph.name.upper()
+    if name.startswith("FDCAN"):
+        return "__HAL_RCC_FDCAN_CLK_ENABLE()"
+    if series == "h7" and name in ("ADC1", "ADC2"):
+        return "__HAL_RCC_ADC12_CLK_ENABLE()"
+    if series == "g4" and name in ("ADC1", "ADC2"):
+        return "__HAL_RCC_ADC12_CLK_ENABLE()"
+    if series == "g4" and name in ("ADC3", "ADC4", "ADC5"):
+        return "__HAL_RCC_ADC345_CLK_ENABLE()"
+    return f"__HAL_RCC_{name}_CLK_ENABLE()"
+
+
+def _find_exti_irq(chip: ChipInfo, pin_num: int) -> str | None:
+    """Resolve the EXTI IRQ enum prefix (without _IRQn) for pin_num from chip interrupts."""
+    irqs = list(chip.interrupts.keys())
+    exact = f"EXTI{pin_num}"
+    if exact in irqs:
+        return f"{exact}_IRQn"
+    if 5 <= pin_num <= 9 and "EXTI9_5" in irqs:
+        return "EXTI9_5_IRQn"
+    if 10 <= pin_num <= 15 and "EXTI15_10" in irqs:
+        return "EXTI15_10_IRQn"
+    for name in irqs:
+        if not name.startswith("EXTI"):
+            continue
+        nums = [int(n) for n in re.findall(r"\d+", name)]
+        if len(nums) == 2 and nums[1] <= pin_num <= nums[0]:
+            return f"{name}_IRQn"
+        if len(nums) == 2 and nums[0] <= pin_num <= nums[1]:
+            return f"{name}_IRQn"
+    return None
+
+
+def _compute_can_timing(clock_hz: int, baud: int, is_fdcan: bool) -> tuple[int, int, int, int]:
+    """Compute a valid (prescaler, seg1, seg2, sjw) tuple for target CAN baud rate."""
+    for tq_total in (20, 16, 10, 8):
+        if clock_hz % (baud * tq_total) == 0:
+            prescaler = clock_hz // (baud * tq_total)
+            seg1 = int(round((tq_total - 1) * 0.75))
+            seg2 = (tq_total - 1) - seg1
+            if seg1 >= 2 and seg2 >= 1 and prescaler >= 1:
+                return prescaler, seg1, seg2, 1
+    # Nearest integer approximation with 10 TQ
+    tq_total = 10 if not is_fdcan else 16
+    prescaler = max(1, round(clock_hz / (baud * tq_total)))
+    seg1 = int(round((tq_total - 1) * 0.75))
+    seg2 = max(1, (tq_total - 1) - seg1)
+    return prescaler, seg1, seg2, 1
+
+
+def determine_enabled_hal_modules(config: Stm32Config, chip: ChipInfo) -> set[str]:
+    """Return the set of HAL module identifiers (e.g. 'GPIO', 'UART', 'FDCAN') to enable."""
+    modules = {"MODULE", "CORTEX", "DMA", "EXTI", "FLASH", "GPIO", "PWR", "RCC"}
+
+    if config.peripherals.uart:
+        modules.add("UART")
+        modules.add("USART")
+    if config.peripherals.spi:
+        modules.add("SPI")
+    if config.peripherals.i2c:
+        modules.add("I2C")
+    if config.peripherals.tim or config.hal.timebase.strip().upper() != "SYSTICK":
+        modules.add("TIM")
+    if config.peripherals.adc:
+        modules.add("ADC")
+    for inst in config.peripherals.can:
+        periph = chip.get_peripheral(inst)
+        if periph.version == "fdcan_v1" or periph.name.startswith("FDCAN"):
+            modules.add("FDCAN")
+        else:
+            modules.add("CAN")
+
+    for mod in config.project.extra_hal_modules:
+        clean = mod.strip().upper().removeprefix("HAL_").removesuffix("_MODULE_ENABLED")
+        if clean:
+            modules.add(clean)
+
+    return modules
+
+
+def patch_hal_conf(
+    template_path: Path,
+    enabled_modules: set[str],
+    hse_hz: int,
+    tick_int_priority: int = 15,
+) -> str:
+    """Transform ST's hal_conf_template.h into a trimmed stm32<series>xx_hal_conf.h."""
+    lines = template_path.read_text(encoding="utf-8", errors="ignore").splitlines(keepends=True)
+    out: list[str] = []
+
+    for line in lines:
+        m_mod = _HAL_MODULE_DEFINE_RE.match(line.rstrip("\r\n"))
+        if m_mod:
+            indent, macro = m_mod.group(1), m_mod.group(2)
+            mod_name = macro.removeprefix("HAL_").removesuffix("_MODULE_ENABLED")
+            newline = "\n" if line.endswith("\n") else ""
+            if mod_name in enabled_modules or macro == "HAL_MODULE_ENABLED":
+                out.append(f"{indent}#define {macro}{newline}")
+            else:
+                out.append(f"{indent}/* #define {macro} */{newline}")
+            continue
+
+        if re.match(r"^\s*#define\s+HSE_VALUE\b", line):
+            out.append(f"#define HSE_VALUE    ((uint32_t){hse_hz}U)\n")
+            continue
+
+        if re.match(r"^\s*#define\s+TICK_INT_PRIORITY\b", line):
+            out.append(f"#define TICK_INT_PRIORITY    ((uint32_t){tick_int_priority}U)\n")
+            continue
+
+        out.append(line)
+
+    return "".join(out)
+
+
+def resolve_hal_sources(hal_src_dir: Path, series: str, enabled_modules: set[str]) -> list[Path]:
+    """Return sorted list of HAL .c driver files needed for enabled_modules."""
+    s = series.lower()
+    core_file = hal_src_dir / f"stm32{s}xx_hal.c"
+    selected: list[Path] = []
+    if core_file.is_file():
+        selected.append(core_file)
+
+    # Map enabled module tokens to HAL filename stems
+    stem_tokens: set[str] = set()
+    for mod in enabled_modules:
+        if mod == "MODULE":
+            continue
+        low = mod.lower()
+        stem_tokens.add(low)
+        if low == "uart":
+            stem_tokens.add("uart")
+        if low == "usart":
+            stem_tokens.add("usart")
+
+    for src in sorted(hal_src_dir.glob(f"stm32{s}xx_hal_*.c")):
+        name = src.name
+        if "_template.c" in name or "_ll_" in name:
+            continue
+        suffix = name.removeprefix(f"stm32{s}xx_hal_").removesuffix(".c")
+        base = suffix[:-3] if suffix.endswith("_ex") else suffix
+        if base in stem_tokens:
+            selected.append(src)
+
+    return selected
+
+
+def init_project(
+    target_dir: Path,
+    name: str,
+    mcu: str,
+    clock_source: str = "hse",
+    hse_hz: int = 25_000_000,
+    sysclk_hz: int | None = None,
+    cpp: bool = False,
+    force: bool = False,
+) -> list[Path]:
+    """Scaffold a new STM32 project directory with stm32.toml, CMake, clangd, and src/main.c."""
+    env = _jinja_env()
+    target_dir = target_dir.resolve()
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    # Verify MCU exists in chip_db upfront
+    chip = get_chip_info_safe(mcu)
+
+    ctx = {
+        "name": name,
+        "mcu": chip.name,
+        "c_standard": "11",
+        "cpp": cpp,
+        "clock_source": clock_source,
+        "hse_hz": hse_hz,
+        "sysclk_hz": sysclk_hz,
+    }
+
+    files_spec = [
+        ("init_stm32.toml.j2", target_dir / "stm32.toml"),
+        ("init_CMakeLists.txt.j2", target_dir / "CMakeLists.txt"),
+        ("init_CMakePresets.json.j2", target_dir / "CMakePresets.json"),
+        ("init_toolchain.cmake.j2", target_dir / "cmake" / "gcc-arm-none-eabi.cmake"),
+        ("init_clangd.j2", target_dir / ".clangd"),
+        ("init_main.c.j2", target_dir / "src" / ("main.cpp" if cpp else "main.c")),
+    ]
+
+    written: list[Path] = []
+    for tpl_name, dest in files_spec:
+        if dest.exists() and not force:
+            raise FileExistsError(f"File already exists: {dest} (use --force to overwrite)")
+
+    for tpl_name, dest in files_spec:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(env.get_template(tpl_name).render(**ctx), encoding="utf-8")
+        written.append(dest)
+
+    return written
+
+
+def get_chip_info_safe(mcu: str) -> ChipInfo:
+    from stm32cube_cli.chip_db import get_chip_info
+
+    return get_chip_info(mcu)
+
+
+def generate_project(
+    project_root: Path,
+    refresh_packs: bool = False,
+) -> GenerateResult:
+    """Generate all BSP, HAL conf, linker script, and CMake files into generated/."""
+    toml_path = project_root / "stm32.toml"
+    if not toml_path.is_file():
+        raise FileNotFoundError(f"Missing stm32.toml in {project_root}")
+
+    config = load_config(toml_path)
+    chip = get_chip_info_safe(config.project.mcu)
+    validate_pins(chip, config)
+
+    clock = solve_clock(chip, config.clock)
+    packs = ensure_series_packs(
+        chip.series,
+        hal_version=config.project.hal_version,
+        cmsis_version=config.project.cmsis_version,
+        refresh=refresh_packs,
+    )
+    cmsis_macro, startup_asm, system_c = resolve_device_files(packs, chip.name)
+    enabled_modules = determine_enabled_hal_modules(config, chip)
+
+    hal_conf_tpl = packs.hal_driver_include / f"stm32{chip.series}xx_hal_conf_template.h"
+    if not hal_conf_tpl.is_file():
+        raise FileNotFoundError(f"Missing HAL conf template: {hal_conf_tpl}")
+
+    hal_conf_text = patch_hal_conf(
+        hal_conf_tpl,
+        enabled_modules,
+        config.clock.hse_hz,
+        tick_int_priority=config.hal.timebase_irq_priority,
+    )
+    hal_sources = resolve_hal_sources(packs.hal_driver_src, chip.series, enabled_modules)
+
+    ctx = _build_template_context(
+        config=config,
+        chip=chip,
+        clock=clock,
+        packs=packs,
+        cmsis_macro=cmsis_macro,
+        startup_asm=startup_asm,
+        system_c=system_c,
+        hal_sources=hal_sources,
+    )
+
+    gen_dir = project_root / "generated"
+    gen_dir.mkdir(parents=True, exist_ok=True)
+
+    env = _jinja_env()
+    rendered: dict[Path, str] = {
+        gen_dir / f"stm32{chip.series}xx_hal_conf.h": hal_conf_text,
+        gen_dir / "linker.ld": env.get_template("linker.ld.j2").render(**ctx),
+        gen_dir / "board_config.h": env.get_template("board_config.h.j2").render(**ctx),
+        gen_dir / "board_clock.c": env.get_template("board_clock.c.j2").render(**ctx),
+        gen_dir / "board_periph.c": env.get_template("board_periph.c.j2").render(**ctx),
+        gen_dir / "stm32_it.c": env.get_template("stm32_it.c.j2").render(**ctx),
+        gen_dir / "syscalls.c": env.get_template("syscalls.c.j2").render(**ctx),
+        gen_dir / "stm32_generated.cmake": env.get_template("stm32_generated.cmake.j2").render(**ctx),
+    }
+    if ctx["has_tim_timebase"]:
+        rendered[gen_dir / "hal_timebase_tim.c"] = env.get_template("hal_timebase_tim.c.j2").render(**ctx)
+
+    written: list[Path] = []
+    for path, content in rendered.items():
+        path.write_text(content, encoding="utf-8")
+        written.append(path)
+
+    return GenerateResult(
+        output_dir=gen_dir,
+        files_written=written,
+        chip=chip,
+        clock=clock,
+        cmsis_device_macro=cmsis_macro,
+        packs=packs,
+    )
+
+
+def _resolve_linker_layout(
+    chip: ChipInfo,
+    config: Stm32Config,
+) -> tuple[MemoryRegion, MemoryRegion, list[MemoryRegion], list[dict[str, Any]]]:
+    """Resolve effective FLASH, primary RAM, extra RAMs, and custom linker sections."""
+    linker = config.linker
+    primary_flash = chip.primary_flash
+    default_primary = chip.primary_ram
+    ram_pool: list[MemoryRegion] = [default_primary, *chip.extra_ram_regions]
+
+    for reg_name, reg_cfg in linker.regions.items():
+        clean_name = reg_name.strip().upper()
+        r_start = reg_cfg.origin
+        r_end = reg_cfg.origin + reg_cfg.size
+        if reg_cfg.kind == "flash":
+            primary_flash = MemoryRegion(name="FLASH", kind="flash", address=r_start, size=reg_cfg.size)
+            continue
+        # Remove regions covered by or matching the custom RAM region
+        filtered: list[MemoryRegion] = []
+        for existing in ram_pool:
+            e_start = existing.address
+            e_end = existing.address + existing.size
+            if existing.name.upper() == clean_name or (e_start >= r_start and e_end <= r_end):
+                continue
+            filtered.append(existing)
+        filtered.append(MemoryRegion(name=clean_name, kind="ram", address=r_start, size=reg_cfg.size))
+        ram_pool = sorted(filtered, key=lambda r: r.address)
+
+    if linker.primary_ram:
+        target = linker.primary_ram.strip().upper()
+        matched = next((r for r in ram_pool if r.name.upper() == target), None)
+        if matched is None:
+            avail = ", ".join(r.name for r in ram_pool)
+            raise ValueError(f"Unknown linker.primary_ram '{linker.primary_ram}'. Available RAM regions: {avail}")
+        primary_ram = matched
+    else:
+        primary_ram = next((r for r in ram_pool if r.address == default_primary.address), ram_pool[0])
+
+    extra_rams = [r for r in ram_pool if r.name != primary_ram.name]
+
+    region_lookup: dict[str, str] = {
+        "FLASH": "FLASH",
+        "RAM": "RAM",
+        primary_ram.name.upper(): "RAM",
+    }
+    for r in extra_rams:
+        region_lookup[r.name.upper()] = r.name
+
+    custom_sections: list[dict[str, Any]] = []
+    for sec_name, sec_cfg in linker.sections.items():
+        clean_sec = sec_name.strip().lstrip(".")
+        target_reg = region_lookup.get(sec_cfg.region.strip().upper())
+        if target_reg is None:
+            avail = ", ".join(sorted({"FLASH", "RAM", primary_ram.name, *(r.name for r in extra_rams)}))
+            raise ValueError(
+                f"Linker section '.{clean_sec}' references unknown region '{sec_cfg.region}'. Available: {avail}"
+            )
+        custom_sections.append(
+            {
+                "name": clean_sec,
+                "sym": re.sub(r"[^A-Za-z0-9_]", "_", clean_sec),
+                "region": target_reg,
+                "align": sec_cfg.align,
+                "noload": sec_cfg.noload,
+            }
+        )
+
+    return primary_flash, primary_ram, extra_rams, custom_sections
+
+
+def _dma_to_ctx(d: ResolvedDma, startup_irqs: dict[str, str]) -> dict[str, Any]:
+    """Convert ResolvedDma to template-ready dictionary."""
+    width_p_map = {
+        "byte": "DMA_PDATAALIGN_BYTE",
+        "halfword": "DMA_PDATAALIGN_HALFWORD",
+        "word": "DMA_PDATAALIGN_WORD",
+    }
+    width_m_map = {
+        "byte": "DMA_MDATAALIGN_BYTE",
+        "halfword": "DMA_MDATAALIGN_HALFWORD",
+        "word": "DMA_MDATAALIGN_WORD",
+    }
+    prio_map = {
+        "low": "DMA_PRIORITY_LOW",
+        "medium": "DMA_PRIORITY_MEDIUM",
+        "high": "DMA_PRIORITY_HIGH",
+        "very_high": "DMA_PRIORITY_VERY_HIGH",
+    }
+    fifo_thresh_map = {
+        "1quarter": "DMA_FIFO_THRESHOLD_1QUARTERFULL",
+        "half": "DMA_FIFO_THRESHOLD_HALFFULL",
+        "3quarters": "DMA_FIFO_THRESHOLD_3QUARTERSFULL",
+        "full": "DMA_FIFO_THRESHOLD_FULL",
+    }
+    return {
+        "owner_periph": d.owner_periph,
+        "signal": d.signal,
+        "direction": d.direction,
+        "link_member": d.link_member,
+        "handle_name": d.handle_name,
+        "instance_macro": d.instance_macro,
+        "controller": d.controller,
+        "irq_base": resolve_irq_base(d.irq_upper, startup_irqs),
+        "request_int": d.request_int,
+        "is_dmamux": d.is_dmamux,
+        "is_f4_stream": d.is_f4_stream,
+        "direction_macro": "DMA_MEMORY_TO_PERIPH" if d.direction == "tx" else "DMA_PERIPH_TO_MEMORY",
+        "periph_align_macro": width_p_map[d.config.data_width],
+        "mem_align_macro": width_m_map[d.config.data_width],
+        "mode_macro": "DMA_CIRCULAR" if d.config.mode == "circular" else "DMA_NORMAL",
+        "priority_macro": prio_map[d.config.priority],
+        "fifo": d.config.fifo,
+        "fifo_threshold_macro": fifo_thresh_map[d.config.fifo_threshold],
+        "irq": d.config.irq,
+        "irq_priority": d.config.irq_priority,
+    }
+
+
+def _build_template_context(
+    config: Stm32Config,
+    chip: ChipInfo,
+    clock: ClockSolution,
+    packs: SeriesPacks,
+    cmsis_macro: str,
+    startup_asm: Path,
+    system_c: Path,
+    hal_sources: list[Path],
+) -> dict[str, Any]:
+    series = chip.series
+    startup_irqs = parse_startup_irq_handlers(startup_asm) if startup_asm.is_file() else {}
+    irq_handlers: list[dict[str, str]] = []
+    seen_irq_handlers: set[str] = set()
+
+    def _add_irq(irq_name: str, body: str) -> str:
+        exact_base = resolve_irq_base(irq_name, startup_irqs)
+        handler_name = f"{exact_base}_IRQHandler"
+        if handler_name not in seen_irq_handlers:
+            seen_irq_handlers.add(handler_name)
+            irq_handlers.append({"handler_name": handler_name, "body": body})
+        return exact_base
+
+    # Linker regions & custom sections
+    primary_flash, primary_ram, extra_rams, custom_sections = _resolve_linker_layout(chip, config)
+
+    # HAL Timebase
+    tb_upper = config.hal.timebase.strip().upper()
+    has_tim_timebase = tb_upper != "SYSTICK"
+    timebase_instance = ""
+    timebase_handle = ""
+    timebase_irq = ""
+    timebase_rcc_enable = ""
+    timebase_apb = 1
+    if has_tim_timebase:
+        if tb_upper in {k.upper() for k in config.peripherals.tim}:
+            raise ValueError(f"HAL timebase '{tb_upper}' conflicts with [peripherals.tim.{tb_upper}]")
+        tb_periph = chip.get_peripheral(tb_upper)
+        tb_irq_raw = tb_periph.interrupts.get("UP") or tb_periph.interrupts.get("GLOBAL") or tb_periph.name
+        timebase_irq = resolve_irq_base(tb_irq_raw, startup_irqs)
+        timebase_instance = tb_periph.name
+        timebase_handle = f"h{tb_periph.name.lower()}"
+        timebase_rcc_enable = _rcc_enable_macro(tb_periph, series)
+        tb_bus = str(tb_periph.rcc.get("bus_clock", "PCLK1")).upper()
+        timebase_apb = 2 if "PCLK2" in tb_bus else 1
+
+    # DMA channels
+    resolved_dmas = resolve_dma_assignments(chip, config)
+    dma_ctx_list = [_dma_to_ctx(d, startup_irqs) for d in resolved_dmas]
+    dma_by_owner: dict[str, list[dict[str, Any]]] = {}
+    for d_ctx in dma_ctx_list:
+        dma_by_owner.setdefault(d_ctx["owner_periph"], []).append(d_ctx)
+        if d_ctx["irq"]:
+            _add_irq(d_ctx["irq_base"], f"HAL_DMA_IRQHandler(&{d_ctx['handle_name']})")
+    dma_controllers = sorted({d["controller"] for d in dma_ctx_list})
+
+    # GPIO
+    gpio_ports: set[str] = set()
+    gpios: list[dict[str, Any]] = []
+    mode_map = {
+        "output_pp": "GPIO_MODE_OUTPUT_PP",
+        "output_od": "GPIO_MODE_OUTPUT_OD",
+        "input": "GPIO_MODE_INPUT",
+        "exti_rising": "GPIO_MODE_IT_RISING",
+        "exti_falling": "GPIO_MODE_IT_FALLING",
+        "exti_both": "GPIO_MODE_IT_RISING_FALLING",
+    }
+    pull_map = {"none": "GPIO_NOPULL", "up": "GPIO_PULLUP", "down": "GPIO_PULLDOWN"}
+    speed_map = {
+        "low": "GPIO_SPEED_FREQ_LOW",
+        "medium": "GPIO_SPEED_FREQ_MEDIUM",
+        "high": "GPIO_SPEED_FREQ_HIGH",
+        "very_high": "GPIO_SPEED_FREQ_HIGH" if series == "f1" else "GPIO_SPEED_FREQ_VERY_HIGH",
+    }
+
+    for name, g in config.peripherals.gpio.items():
+        port, pin_num, _, pin_macro = _split_pin(g.pin)
+        gpio_ports.add(port)
+        macro_prefix = re.sub(r"[^A-Za-z0-9_]", "_", (g.label or name).upper())
+        is_output = g.mode in ("output_pp", "output_od")
+        exti_irq = _find_exti_irq(chip, pin_num) if g.mode.startswith("exti_") else None
+        if exti_irq:
+            irq_base = resolve_irq_base(exti_irq.removesuffix("_IRQn"), startup_irqs)
+            exti_irq = f"{irq_base}_IRQn"
+            _add_irq(irq_base, f"HAL_GPIO_EXTI_IRQHandler({pin_macro})")
+        gpios.append(
+            {
+                "name": name,
+                "macro_prefix": macro_prefix,
+                "port": port,
+                "pin_macro": pin_macro,
+                "is_output": is_output,
+                "initial_state": "GPIO_PIN_SET" if g.initial == "high" else "GPIO_PIN_RESET",
+                "mode_macro": mode_map[g.mode],
+                "pull_macro": pull_map[g.pull],
+                "speed_macro": speed_map[g.speed],
+                "exti_irq": exti_irq,
+            }
+        )
+
+    # UART
+    uarts: list[dict[str, Any]] = []
+    uart_mode_map = {"tx_rx": "UART_MODE_TX_RX", "rx": "UART_MODE_RX", "tx": "UART_MODE_TX"}
+    for inst, u in config.peripherals.uart.items():
+        periph = chip.get_peripheral(inst)
+        ports: list[str] = []
+        tx_port = tx_pin_macro = tx_af_macro = None
+        rx_port = rx_pin_macro = rx_af_macro = None
+        if u.tx and u.mode in ("tx_rx", "tx"):
+            tx_port, _, _, tx_pin_macro = _split_pin(u.tx)
+            tx_af = chip.find_pin_af(periph.name, "TX", u.tx)
+            tx_af_macro = f"(uint8_t){tx_af}U" if tx_af is not None else "0U"
+            ports.append(tx_port)
+        if u.rx and u.mode in ("tx_rx", "rx"):
+            rx_port, _, _, rx_pin_macro = _split_pin(u.rx)
+            rx_af = chip.find_pin_af(periph.name, "RX", u.rx)
+            rx_af_macro = f"(uint8_t){rx_af}U" if rx_af is not None else "0U"
+            if rx_port not in ports:
+                ports.append(rx_port)
+        handle = f"h{periph.name.lower()}"
+        irq_name = resolve_irq_base(periph.interrupts.get("GLOBAL", periph.name), startup_irqs)
+        if u.irq:
+            _add_irq(irq_name, f"HAL_UART_IRQHandler(&{handle})")
+        uarts.append(
+            {
+                "instance": periph.name,
+                "handle": handle,
+                "baud": u.baud,
+                "mode_macro": uart_mode_map[u.mode],
+                "word_length_macro": "UART_WORDLENGTH_9B" if u.word_length == 9 else "UART_WORDLENGTH_8B",
+                "stop_bits_macro": "UART_STOPBITS_2" if u.stop_bits == 2 else "UART_STOPBITS_1",
+                "parity_macro": {"none": "UART_PARITY_NONE", "even": "UART_PARITY_EVEN", "odd": "UART_PARITY_ODD"}[
+                    u.parity
+                ],
+                "rcc_enable": _rcc_enable_macro(periph, series),
+                "ports": ports,
+                "tx_port": tx_port,
+                "tx_pin_macro": tx_pin_macro,
+                "tx_af_macro": tx_af_macro,
+                "rx_port": rx_port,
+                "rx_pin_macro": rx_pin_macro,
+                "rx_af_macro": rx_af_macro,
+                "irq": u.irq,
+                "irq_name": irq_name,
+                "irq_priority": u.irq_priority,
+                "dmas": dma_by_owner.get(periph.name, []),
+            }
+        )
+
+    # SPI
+    spis: list[dict[str, Any]] = []
+    for inst, s in config.peripherals.spi.items():
+        periph = chip.get_peripheral(inst)
+        handle = f"h{periph.name.lower()}"
+        pins_ctx: list[dict[str, str]] = []
+        ports = []
+        for sig, pin_val in (("SCK", s.sck), ("MISO", s.miso), ("MOSI", s.mosi)):
+            if not pin_val:
+                continue
+            port, _, _, pin_macro = _split_pin(pin_val)
+            af = chip.find_pin_af(periph.name, sig, pin_val)
+            if port not in ports:
+                ports.append(port)
+            pins_ctx.append(
+                {
+                    "port": port,
+                    "pin_macro": pin_macro,
+                    "af_macro": f"(uint8_t){af}U" if af is not None else "0U",
+                }
+            )
+        irq_name = resolve_irq_base(periph.interrupts.get("GLOBAL", periph.name), startup_irqs)
+        if s.irq:
+            _add_irq(irq_name, f"HAL_SPI_IRQHandler(&{handle})")
+        spis.append(
+            {
+                "instance": periph.name,
+                "handle": handle,
+                "mode_macro": "SPI_MODE_MASTER" if s.mode == "master" else "SPI_MODE_SLAVE",
+                "data_size_macro": "SPI_DATASIZE_16BIT" if s.data_size == 16 else "SPI_DATASIZE_8BIT",
+                "cpol_macro": "SPI_POLARITY_HIGH" if s.cpol == "high" else "SPI_POLARITY_LOW",
+                "cpha_macro": "SPI_PHASE_2EDGE" if s.cpha == "2edge" else "SPI_PHASE_1EDGE",
+                "prescaler_macro": f"SPI_BAUDRATEPRESCALER_{s.prescaler}",
+                "rcc_enable": _rcc_enable_macro(periph, series),
+                "ports": ports,
+                "pins": pins_ctx,
+                "irq": s.irq,
+                "irq_name": irq_name,
+                "dmas": dma_by_owner.get(periph.name, []),
+            }
+        )
+
+    # I2C
+    i2cs: list[dict[str, Any]] = []
+    for inst, ic in config.peripherals.i2c.items():
+        periph = chip.get_peripheral(inst)
+        handle = f"h{periph.name.lower()}"
+        scl_port, _, _, scl_pin_macro = _split_pin(ic.scl)
+        sda_port, _, _, sda_pin_macro = _split_pin(ic.sda)
+        scl_af = chip.find_pin_af(periph.name, "SCL", ic.scl)
+        sda_af = chip.find_pin_af(periph.name, "SDA", ic.sda)
+        version = periph.version or ("v1" if series in ("f1", "f4") else "v2")
+        default_timing = 0x00B03FDB if ic.speed_hz >= 400_000 else 0x10909CEC
+        timing_val = ic.timing if ic.timing is not None else default_timing
+        ev_irq = resolve_irq_base(periph.interrupts.get("EV", f"{periph.name}_EV"), startup_irqs)
+        er_irq = resolve_irq_base(periph.interrupts.get("ER", f"{periph.name}_ER"), startup_irqs)
+        if ic.irq:
+            _add_irq(ev_irq, f"HAL_I2C_EV_IRQHandler(&{handle})")
+            _add_irq(er_irq, f"HAL_I2C_ER_IRQHandler(&{handle})")
+        i2cs.append(
+            {
+                "instance": periph.name,
+                "handle": handle,
+                "version": version,
+                "speed_hz": ic.speed_hz,
+                "timing_hex": f"0x{timing_val:08X}U",
+                "rcc_enable": _rcc_enable_macro(periph, series),
+                "scl_port": scl_port,
+                "scl_pin_macro": scl_pin_macro,
+                "scl_af_macro": f"(uint8_t){scl_af}U" if scl_af is not None else "0U",
+                "sda_port": sda_port,
+                "sda_pin_macro": sda_pin_macro,
+                "sda_af_macro": f"(uint8_t){sda_af}U" if sda_af is not None else "0U",
+                "irq": ic.irq,
+                "ev_irq_name": ev_irq,
+                "er_irq_name": er_irq,
+                "dmas": dma_by_owner.get(periph.name, []),
+            }
+        )
+
+    # TIM
+    tims: list[dict[str, Any]] = []
+    tim_has_base = False
+    tim_has_pwm = False
+    for inst, t in config.peripherals.tim.items():
+        periph = chip.get_peripheral(inst)
+        handle = f"h{periph.name.lower()}"
+        ch_list: list[dict[str, Any]] = []
+        ports = []
+        for ch_num, pin_val in sorted(t.channels.items()):
+            port, _, _, pin_macro = _split_pin(pin_val)
+            af = chip.find_pin_af(periph.name, f"CH{ch_num}", pin_val)
+            if port not in ports:
+                ports.append(port)
+            ch_list.append(
+                {
+                    "channel": ch_num,
+                    "port": port,
+                    "pin_macro": pin_macro,
+                    "af_macro": f"(uint8_t){af}U" if af is not None else "0U",
+                }
+            )
+        if ch_list:
+            tim_has_pwm = True
+        else:
+            tim_has_base = True
+        irq_raw = periph.interrupts.get("UP") or periph.interrupts.get("GLOBAL") or periph.name
+        irq_name = resolve_irq_base(irq_raw, startup_irqs)
+        if t.irq:
+            _add_irq(irq_name, f"HAL_TIM_IRQHandler(&{handle})")
+        tims.append(
+            {
+                "instance": periph.name,
+                "handle": handle,
+                "prescaler": t.prescaler,
+                "period": t.period,
+                "channels": ch_list,
+                "ports": ports,
+                "rcc_enable": _rcc_enable_macro(periph, series),
+                "irq": t.irq,
+                "irq_name": irq_name,
+            }
+        )
+
+    # CAN / FDCAN
+    cans: list[dict[str, Any]] = []
+    has_fdcan = False
+    has_bxcan = False
+    fdcan_offset = 0
+    for inst, c in config.peripherals.can.items():
+        periph = chip.get_peripheral(inst)
+        is_fdcan = periph.version == "fdcan_v1" or periph.name.startswith("FDCAN")
+        if is_fdcan:
+            has_fdcan = True
+        else:
+            has_bxcan = True
+        handle_type = "FDCAN_HandleTypeDef" if is_fdcan else "CAN_HandleTypeDef"
+        handle = f"h{periph.name.lower()}"
+        tx_port, _, _, tx_pin_macro = _split_pin(c.tx)
+        rx_port, _, _, rx_pin_macro = _split_pin(c.rx)
+        tx_af = chip.find_pin_af(periph.name, "TX", c.tx)
+        rx_af = chip.find_pin_af(periph.name, "RX", c.rx)
+
+        if is_fdcan and series == "h7":
+            vco_out = (clock.input_hz // clock.pllm) * clock.plln
+            can_clk_hz = vco_out // clock.pllq
+        else:
+            can_clk_hz = clock.pclk1_hz
+
+        presc, seg1, seg2, sjw = _compute_can_timing(can_clk_hz, c.baud, is_fdcan)
+        presc = c.prescaler if c.prescaler is not None else presc
+        seg1 = c.seg1 if c.seg1 is not None else seg1
+        seg2 = c.seg2 if c.seg2 is not None else seg2
+        sjw = c.sjw
+
+        it0_irq = resolve_irq_base(periph.interrupts.get("IT0", f"{periph.name}_IT0"), startup_irqs)
+        rx0_irq = resolve_irq_base(periph.interrupts.get("RX0", f"{periph.name}_RX0"), startup_irqs)
+        if c.irq:
+            if is_fdcan:
+                _add_irq(it0_irq, f"HAL_FDCAN_IRQHandler(&{handle})")
+            else:
+                _add_irq(rx0_irq, f"HAL_CAN_IRQHandler(&{handle})")
+
+        cans.append(
+            {
+                "instance": periph.name,
+                "handle": handle,
+                "handle_type": handle_type,
+                "is_fdcan": is_fdcan,
+                "prescaler": presc,
+                "seg1": seg1,
+                "seg2": seg2,
+                "sjw": sjw,
+                "msg_ram_offset": fdcan_offset,
+                "rcc_enable": _rcc_enable_macro(periph, series),
+                "tx_port": tx_port,
+                "tx_pin_macro": tx_pin_macro,
+                "tx_af_macro": f"(uint8_t){tx_af}U" if tx_af is not None else "0U",
+                "rx_port": rx_port,
+                "rx_pin_macro": rx_pin_macro,
+                "rx_af_macro": f"(uint8_t){rx_af}U" if rx_af is not None else "0U",
+                "irq": c.irq,
+                "it0_irq_name": it0_irq,
+                "rx0_irq_name": rx0_irq,
+            }
+        )
+        if is_fdcan:
+            fdcan_offset += 256
+
+    # ADC
+    adcs: list[dict[str, Any]] = []
+    for inst, a in config.peripherals.adc.items():
+        periph = chip.get_peripheral(inst)
+        handle = f"h{periph.name.lower()}"
+        ch_list = []
+        ports = []
+        for ch_num, pin_val in sorted(a.channels.items()):
+            port, _, _, pin_macro = _split_pin(pin_val)
+            if port not in ports:
+                ports.append(port)
+            ch_list.append({"channel": ch_num, "port": port, "pin_macro": pin_macro})
+        adcs.append(
+            {
+                "instance": periph.name,
+                "handle": handle,
+                "resolution": a.resolution,
+                "rcc_enable": _rcc_enable_macro(periph, series),
+                "ports": ports,
+                "channels": ch_list,
+                "dmas": dma_by_owner.get(periph.name, []),
+            }
+        )
+
+    include_dirs = [
+        packs.cmsis_core_include.as_posix(),
+        packs.cmsis_device_include.as_posix(),
+        packs.hal_driver_include.as_posix(),
+    ]
+    legacy_inc = packs.hal_driver_include / "Legacy"
+    if legacy_inc.is_dir():
+        include_dirs.append(legacy_inc.as_posix())
+
+    return {
+        "chip": chip,
+        "series": series,
+        "clock": clock,
+        "rtos": config.hal.rtos,
+        "has_tim_timebase": has_tim_timebase,
+        "timebase_instance": timebase_instance,
+        "timebase_handle": timebase_handle,
+        "timebase_irq": timebase_irq,
+        "timebase_rcc_enable": timebase_rcc_enable,
+        "timebase_apb": timebase_apb,
+        "primary_flash": primary_flash,
+        "primary_ram": primary_ram,
+        "extra_rams": extra_rams,
+        "custom_sections": custom_sections,
+        "heap_size_hex": f"0x{config.build.heap_size:X}",
+        "stack_size_hex": f"0x{config.build.stack_size:X}",
+        "gpio_ports_to_enable": sorted(gpio_ports),
+        "gpios": gpios,
+        "dma_channels": dma_ctx_list,
+        "dma_controllers": dma_controllers,
+        "uarts": uarts,
+        "spis": spis,
+        "i2cs": i2cs,
+        "tims": tims,
+        "tim_has_base": tim_has_base,
+        "tim_has_pwm": tim_has_pwm,
+        "cans": cans,
+        "has_fdcan": has_fdcan,
+        "has_bxcan": has_bxcan,
+        "adcs": adcs,
+        "irq_handlers": irq_handlers,
+        "target_flags": " ".join(chip.gcc_cpu_flags),
+        "hal_sources": [p.as_posix() for p in hal_sources],
+        "system_c_path": system_c.as_posix(),
+        "startup_asm_path": startup_asm.as_posix(),
+        "include_dirs": include_dirs,
+        "cmsis_device_macro": cmsis_macro,
+        "hse_hz": config.clock.hse_hz,
+        "extra_defines": config.build.extra_defines,
+        "extra_cflags": config.build.extra_cflags,
+        "use_printf_float": config.build.use_printf_float,
+    }
