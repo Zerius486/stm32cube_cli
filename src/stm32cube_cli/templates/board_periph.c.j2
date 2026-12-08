@@ -119,7 +119,11 @@ static void board_uart_init(void)
     {{ u.handle }}.Init.ClockPrescaler = UART_PRESCALER_DIV1;
     {{ u.handle }}.AdvancedInit.AdvFeatureInit = UART_ADVFEATURE_NO_INIT;
 {% endif %}
+{% if u.de_port %}
+    if (HAL_RS485Ex_Init(&{{ u.handle }}, {{ u.rs485_polarity_macro }}, 0, 0) != HAL_OK)
+{% else %}
     if (HAL_UART_Init(&{{ u.handle }}) != HAL_OK)
+{% endif %}
     {
         Error_Handler();
     }
@@ -165,6 +169,14 @@ void HAL_UART_MspInit(UART_HandleTypeDef *huart)
         GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
         GPIO_InitStruct.Alternate = {{ u.rx_af_macro }};
         HAL_GPIO_Init({{ u.rx_port }}, &GPIO_InitStruct);
+{% endif %}
+{% if u.de_port %}
+        GPIO_InitStruct.Pin = {{ u.de_pin_macro }};
+        GPIO_InitStruct.Mode = GPIO_MODE_AF_PP;
+        GPIO_InitStruct.Pull = GPIO_NOPULL;
+        GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
+        GPIO_InitStruct.Alternate = {{ u.de_af_macro }};
+        HAL_GPIO_Init({{ u.de_port }}, &GPIO_InitStruct);
 {% endif %}
 {% endif %}
 {% for d in u.dmas %}
@@ -651,8 +663,13 @@ void HAL_ADC_MspInit(ADC_HandleTypeDef *hadc)
 }
 {% endif %}
 
+__attribute__((weak)) void board_pre_init(void)
+{
+}
+
 void board_init(void)
 {
+    board_pre_init();
 {% if series == "h7" %}
     SCB_EnableICache();
     SCB_EnableDCache();

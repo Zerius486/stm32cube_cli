@@ -51,7 +51,7 @@ stm32 size --top 10
 
 1. 将业务源码加入 `CMakeLists.txt`（如 `src/` 或自定义框架目录）。
 2. 若使用了 FreeRTOS / CMSIS-DSP：在顶层 `CMakeLists.txt` 直接将 `third_party/FreeRTOS` 与 `CMSIS-DSP` 编译为独立静态库并链接到主目标，同时在 `src/` 维护 `FreeRTOSConfig.h` 与任务入口。
-3. 若使用了 Cortex-M7 MPU 区域保护（如配置 `RAM_D2` 为 Non-Cacheable）或 RS485 `DE` 引脚 / `PLL3` 特定分频，在用户初始化函数（如 `board_user_init()`）中显式配置，彻底摆脱 CubeMX 重新生成覆盖代码的风险。
+3. 若使用了 Cortex-M7 MPU 区域保护（如配置 `RAM_D2` 为 Non-Cacheable），在用户代码实现强定义的 `void board_pre_init(void)`（`board_init()` 会在使能 I-Cache / D-Cache 前自动先调用 `board_pre_init()`）；若使用了 `PLL3` 等特定内核分频，在用户板级初始化中显式配置，彻底摆脱 CubeMX 重新生成覆盖代码的风险。
 
 ---
 
@@ -61,9 +61,9 @@ stm32 size --top 10
 | :--- | :--- | :--- |
 | MCU / 时钟主频 | 自动迁移 | 提取 `Mcu.Name`、HSE/HSI 源、HSE 频率与目标 `SYSCLK` |
 | GPIO / EXTI | 自动迁移 | 提取 `GPIO_Output`、`GPIO_Input`、`GPIO_EXTI*`、`GPIO_Label`、`PinState`、`GPIO_Speed`、`GPIO_PuPd` |
-| UART / USART | 自动迁移 | 含 `TX/RX` 与仅接收模式（如 SBUS 所需的 `mode = "rx"`、9 位校验、2 停止位）及中断优先级 |
+| UART / USART | 自动迁移 | 含 `TX/RX`、仅接收模式（`mode = "rx"`）、RS485 DE 引脚（`rs485_de`）及标准 `huartN` 句柄 |
 | SPI / I2C / TIM / FDCAN / CAN / ADC | 自动迁移 | 自动提取引脚 AF、波特率/分频/计数周期表达式（如 `10000-1`）与中断使能 |
 | DMA / DMAMUX | 自动迁移 | 绑定 Stream/Channel、Circular/Normal、FIFO/Threshold、优先级与 DMA 中断 |
 | HAL TIM 时基 & RTOS 让渡 | 自动迁移 | 识别 `NVIC.TimeBaseIP`（如 `TIM6`）与 `FREERTOS`，自动生成 `hal_timebase_tim.c` |
 | FreeRTOS 内核与任务列表 | **提示手工接入** | 建议作为独立 CMake 第三方库管理，不混入生成代码 |
-| MPU / RS485 DE / PLL2-3 / OCTOSPI / USB / ETH | **提示手工接入** | 保持在用户板级胶水代码中显式维护 |
+| MPU / PLL2-3 / OCTOSPI / USB / ETH | **提示手工接入** | 保持在用户板级胶水代码（如 `board_pre_init()`）中显式维护 |

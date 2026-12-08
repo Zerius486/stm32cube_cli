@@ -75,7 +75,11 @@ def test_render_h7_and_f1_templates(tmp_path: Path) -> None:
                 kind="usart",
                 version="v4",
                 block="USART",
-                pins=[PinMuxOption("PA9", "TX", 7), PinMuxOption("PA10", "RX", 7)],
+                pins=[
+                    PinMuxOption("PA9", "TX", 7),
+                    PinMuxOption("PA10", "RX", 7),
+                    PinMuxOption("PA12", "DE", 7),
+                ],
                 interrupts={"GLOBAL": "USART1"},
                 rcc={"enable": {"field": "USART1EN"}},
             ),
@@ -97,7 +101,7 @@ def test_render_h7_and_f1_templates(tmp_path: Path) -> None:
             "project": {"name": "bot", "mcu": "STM32H723ZG"},
             "peripherals": {
                 "gpio": {"btn": {"pin": "PC13", "mode": "exti_falling", "pull": "up"}},
-                "uart": {"USART1": {"tx": "PA9", "rx": "PA10", "baud": 921600, "irq": True}},
+                "uart": {"USART1": {"tx": "PA9", "rx": "PA10", "rs485_de": "PA12", "baud": 921600, "irq": True}},
                 "can": {"FDCAN1": {"tx": "PD1", "rx": "PD0", "baud": 1000000, "irq": True}},
             },
         }
@@ -136,7 +140,9 @@ def test_render_h7_and_f1_templates(tmp_path: Path) -> None:
     cmake = env.get_template("stm32_generated.cmake.j2").render(**ctx)
 
     assert "__HAL_RCC_FDCAN_CLK_ENABLE();" in periph_c
-    assert "HAL_UART_IRQHandler(&husart1);" in it_c
+    assert "HAL_RS485Ex_Init(&huart1, UART_DE_POLARITY_HIGH, 0, 0)" in periph_c
+    assert "board_pre_init();" in periph_c
+    assert "HAL_UART_IRQHandler(&huart1);" in it_c
     assert "HAL_FDCAN_IRQHandler(&hfdcan1);" in it_c
     assert "HAL_GPIO_EXTI_IRQHandler(GPIO_PIN_13);" in it_c
     assert "AXISRAM (xrw)" in ld

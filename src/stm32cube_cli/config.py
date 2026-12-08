@@ -107,9 +107,11 @@ class UartConfig(_StrictModel):
     parity: Literal["none", "even", "odd"] = "none"
     irq: bool = False
     irq_priority: int = Field(default=5, ge=0, le=15)
+    rs485_de: str | None = None
+    rs485_polarity: Literal["high", "low"] = "high"
     dma: PeripheralDmaConfig | None = None
 
-    @field_validator("tx", "rx")
+    @field_validator("tx", "rx", "rs485_de")
     @classmethod
     def _validate_pins(cls, value: str | None) -> str | None:
         return normalize_pin_name(value) if value is not None else None

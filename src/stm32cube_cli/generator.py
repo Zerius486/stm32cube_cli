@@ -590,7 +590,14 @@ def _build_template_context(
             rx_af_macro = f"(uint8_t){rx_af}U" if rx_af is not None else "0U"
             if rx_port not in ports:
                 ports.append(rx_port)
-        handle = f"h{periph.name.lower()}"
+        handle = f"h{re.sub(r'^usart', 'uart', periph.name.lower())}"
+        de_port = de_pin_macro = de_af_macro = None
+        if u.rs485_de:
+            de_port, _, _, de_pin_macro = _split_pin(u.rs485_de)
+            de_af = chip.find_pin_af(periph.name, "DE", u.rs485_de)
+            de_af_macro = f"(uint8_t){de_af}U" if de_af is not None else "0U"
+            if de_port not in ports:
+                ports.append(de_port)
         irq_name = resolve_irq_base(periph.interrupts.get("GLOBAL", periph.name), startup_irqs)
         if u.irq:
             _add_irq(irq_name, f"HAL_UART_IRQHandler(&{handle})")
@@ -613,6 +620,10 @@ def _build_template_context(
                 "rx_port": rx_port,
                 "rx_pin_macro": rx_pin_macro,
                 "rx_af_macro": rx_af_macro,
+                "de_port": de_port,
+                "de_pin_macro": de_pin_macro,
+                "de_af_macro": de_af_macro,
+                "rs485_polarity_macro": "UART_DE_POLARITY_LOW" if u.rs485_polarity == "low" else "UART_DE_POLARITY_HIGH",
                 "irq": u.irq,
                 "irq_name": irq_name,
                 "irq_priority": u.irq_priority,

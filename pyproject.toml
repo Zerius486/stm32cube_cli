@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "stm32cube_cli"
-version = "0.1.0"
+version = "0.2.0"
 description = "Zero-Cube cross-platform STM32 CLI for chip metadata, modular ST HAL/CMSIS packs, declarative BSP codegen, CMake/Ninja build, size analysis, multi-probe flashing, and serial monitoring"
 readme = "README.md"
 license = "MIT"

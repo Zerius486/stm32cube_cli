@@ -220,6 +220,10 @@ def render_stm32_toml(cfg: Stm32Config) -> str:
             lines.append(f"tx = {_toml_str(u.tx)}")
         if u.rx:
             lines.append(f"rx = {_toml_str(u.rx)}")
+        if u.rs485_de:
+            lines.append(f"rs485_de = {_toml_str(u.rs485_de)}")
+            if u.rs485_polarity != "high":
+                lines.append(f"rs485_polarity = {_toml_str(u.rs485_polarity)}")
         if u.word_length != 8:
             lines.append(f"word_length = {u.word_length}")
         if u.stop_bits != 1:
@@ -433,7 +437,6 @@ def import_ioc(ioc_path: Path, chip_override: ChipInfo | None = None) -> IocImpo
     gpios: dict[str, GpioPinConfig] = {}
     used_gpio_names: set[str] = set()
     unmigrated_pin_ips: set[str] = set()
-    rs485_uarts: list[str] = []
 
     for pin_name, attrs in sorted(pins.items()):
         sig = attrs.get("Signal", "")
@@ -493,15 +496,10 @@ def import_ioc(ioc_path: Path, chip_override: ChipInfo | None = None) -> IocImpo
         if "_" in clean_sig:
             inst, p_sig = clean_sig.split("_", 1)
             inst_up = inst.upper()
-            if p_sig.upper() == "DE" and (inst_up.startswith("USART") or inst_up.startswith("UART")):
-                rs485_uarts.append(f"{inst_up} ({pin_name})")
-            elif inst_up in enabled_ips or not enabled_ips:
+            if inst_up in enabled_ips or not enabled_ips:
                 periph_pins.setdefault(inst_up, {})[p_sig.upper()] = pin_name
             elif inst_up.startswith(("OCTOSPI", "QUADSPI", "SDMMC", "FMC", "ETH", "USB")):
                 unmigrated_pin_ips.add(inst_up)
-
-    if rs485_uarts:
-        warnings.append(f"RS485 DE hardware flow control pin(s) not auto-configured: {', '.join(sorted(rs485_uarts))}")
 
     # UARTs
     uarts: dict[str, UartConfig] = {}
@@ -538,6 +536,7 @@ def import_ioc(ioc_path: Path, chip_override: ChipInfo | None = None) -> IocImpo
             parity=parity,  # type: ignore[arg-type]
             irq=irq_en,
             irq_priority=irq_prio,
+            rs485_de=p_map.get("DE"),
             dma=dma_cfg,
         )
 

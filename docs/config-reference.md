@@ -116,6 +116,11 @@ stop_bits = 2           # 1 | 2
 parity = "even"         # none | even | odd
 irq = true
 irq_priority = 5
+# rs485_de = "PD4"      # 可选 RS485 DE 硬件流控引脚（自动生成 HAL_RS485Ex_Init）
+# rs485_polarity = "high" # high | low
+
+# 说明：所有 UART/USART 实例统一导出标准句柄名 huartN（如 USART1 -> huart1，UART5 -> huart5）。
+# 如需在 I-Cache/D-Cache 开启前配置 MPU，可在用户代码中实现 void board_pre_init(void)。
 
 [peripherals.uart.UART5.dma.rx]
 stream = "DMA1_Stream4" # 可省略，省略时自动分配空闲 Stream/Channel

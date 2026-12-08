@@ -417,6 +417,9 @@ def validate_pins(chip: ChipInfo, config: Stm32Config) -> list[PinAssignment]:
         if uart.rx:
             rx_af = chip.find_pin_af(periph_name, "RX", uart.rx)
             _claim(uart.rx, f"uart.{periph_name}.RX", "RX", rx_af)
+        if uart.rs485_de:
+            de_af = chip.find_pin_af(periph_name, "DE", uart.rs485_de)
+            _claim(uart.rs485_de, f"uart.{periph_name}.DE", "DE", de_af)
 
     for inst, spi in config.peripherals.spi.items():
         periph_name = inst.upper()

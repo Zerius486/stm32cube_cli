@@ -39,6 +39,7 @@ extern TIM_HandleTypeDef {{ timebase_handle }};
 extern DMA_HandleTypeDef {{ d.handle_name }};
 {% endfor %}
 
+void board_pre_init(void);
 void board_init(void);
 void SystemClock_Config(void);
 void Error_Handler(void);

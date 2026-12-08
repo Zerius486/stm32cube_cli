@@ -31,6 +31,20 @@ def _synthetic_chip() -> ChipInfo:
             ChipDmaChannel("DMA1_CH4", "DMA1", 4, "DMAMUX1"),
         ],
         peripherals={
+            "USART3": PeripheralInfo(
+                name="USART3",
+                address=0x40004800,
+                kind="usart",
+                version="v4",
+                block="USART",
+                pins=[
+                    PinMuxOption("PD8", "TX", 7),
+                    PinMuxOption("PD9", "RX", 7),
+                    PinMuxOption("PB14", "DE", 7),
+                ],
+                interrupts={"GLOBAL": "USART3"},
+                rcc={"enable": {"field": "USART3EN"}},
+            ),
             "UART5": PeripheralInfo(
                 name="UART5",
                 address=0x40005000,
@@ -89,7 +103,8 @@ Mcu.IP4=NVIC
 Mcu.IP5=RCC
 Mcu.IP6=TIM3
 Mcu.IP7=UART5
-Mcu.IPNb=8
+Mcu.IP8=USART3
+Mcu.IPNb=9
 ProjectManager.ProjectName=robot_ctrl
 ProjectManager.HeapSize=0x2000
 ProjectManager.StackSize=0x4000
@@ -106,6 +121,11 @@ PC14-OSC32_IN.Signal=GPIO_Output
 PC14-OSC32_IN.GPIO_Label=LED_STAT
 PC14-OSC32_IN.PinState=GPIO_PIN_SET
 PD2.Signal=UART5_RX
+PD8.Signal=USART3_TX
+PD9.Signal=USART3_RX
+PB14.Signal=USART3_DE
+USART3.BaudRate=1000000
+NVIC.USART3_IRQn=true\:5\:0\:true\:false
 PB1.Signal=S_TIM3_CH4
 PD0.Signal=FDCAN1_RX
 PD1.Signal=FDCAN1_TX
@@ -149,6 +169,7 @@ Dma.UART5_RX.0.FIFOMode=DMA_FIFOMODE_DISABLE
     assert cfg.peripherals.uart["UART5"].dma is not None
     assert cfg.peripherals.uart["UART5"].dma.rx is not None
     assert cfg.peripherals.uart["UART5"].dma.rx.stream == "DMA1_STREAM4"
+    assert cfg.peripherals.uart["USART3"].rs485_de == "PB14"
     assert cfg.peripherals.tim["TIM3"].prescaler == 239
     assert cfg.peripherals.tim["TIM3"].period == 9999
     assert cfg.peripherals.tim["TIM3"].channels[4] == "PB1"

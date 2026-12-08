@@ -244,6 +244,8 @@ def test_startup_irq_casing_and_timebase_linker_render(tmp_path: Path) -> None:
     assert "void DMA1_Stream0_IRQHandler(void)" in it_c
     assert "RCC_APB1_DIV1" in tb_c
     assert "__HAL_LINKDMA(huart, hdmarx, hdma_usart1_rx);" in periph_c
+    assert "UART_HandleTypeDef huart1;" in periph_c
+    assert "board_pre_init();" in periph_c
     assert "RAM (xrw)       : ORIGIN = 0x24000000, LENGTH = 327680" in ld
     assert "RAM_D2 (xrw)    : ORIGIN = 0x30000000, LENGTH = 32768" in ld
     assert ".dma_buffer (NOLOAD) : ALIGN(32)" in ld
