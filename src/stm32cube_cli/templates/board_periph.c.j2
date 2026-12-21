@@ -23,7 +23,7 @@ ADC_HandleTypeDef {{ a.handle }};
 DMA_HandleTypeDef {{ d.handle_name }};
 {% endfor %}
 
-void Error_Handler(void)
+__attribute__((weak)) void Error_Handler(void)
 {
     __disable_irq();
     while (1)

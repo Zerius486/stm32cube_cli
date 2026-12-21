@@ -7,6 +7,7 @@ from typing import Optional
 
 import typer
 from rich.console import Console
+from rich.markup import escape as rich_escape
 from rich.progress import BarColumn, DownloadColumn, Progress, TextColumn, TransferSpeedColumn
 from rich.table import Table
 
@@ -43,7 +44,7 @@ app.add_typer(probe_app, name="probe")
 
 
 def _fail(msg: str, code: int = 1) -> None:
-    err_console.print(f"[bold red]Error:[/bold red] {msg}")
+    err_console.print(f"[bold red]Error:[/bold red] {rich_escape(msg)}")
     raise typer.Exit(code=code)
 
 
@@ -86,7 +87,11 @@ def doctor() -> None:
         status = "[green]OK[/green]" if c.found else ("[red]MISSING[/red]" if c.category == "required" else "[dim]not found[/dim]")
         if not c.found and c.category == "required":
             missing_required = True
-        info = f"{c.version}\n[dim]{c.path}[/dim]" if c.found else f"[dim]{c.hint}[/dim]"
+        info = (
+            f"{rich_escape(c.version)}\n[dim]{rich_escape(str(c.path))}[/dim]"
+            if c.found
+            else f"[dim]{rich_escape(c.hint)}[/dim]"
+        )
         table.add_row(c.name, c.category, status, info)
 
     console.print(table)
@@ -147,7 +152,7 @@ def _run_gen(project_dir: Optional[Path], refresh_packs: bool) -> None:
     if clk.is_fallback_hsi:
         console.print("  [yellow]Note:[/yellow] Using generic HSI fallback clock for this series.")
     for warn in res.warnings:
-        console.print(f"  [yellow]Warning:[/yellow] {warn}")
+        console.print(f"  [yellow]Warning:[/yellow] {rich_escape(warn)}")
     console.print(
         f"  Packs: cmsis-core={res.packs.cmsis_core_version}, "
         f"device={res.packs.cmsis_device_version}, hal={res.packs.hal_driver_version}"
@@ -200,7 +205,7 @@ def import_ioc_cmd(
         warn_table.add_column("#", justify="right", style="yellow")
         warn_table.add_column("Note", style="yellow")
         for idx, msg in enumerate(res.warnings, 1):
-            warn_table.add_row(str(idx), msg)
+            warn_table.add_row(str(idx), rich_escape(msg))
         console.print(warn_table)
 
 
@@ -595,20 +600,20 @@ def probe_list() -> None:
     console.print("[bold]SWD Probes:[/bold]")
     if summary.swd_probes:
         for line in summary.swd_probes:
-            console.print(f"  {line}")
+            console.print(f"  {line}", markup=False)
     else:
         console.print("  [dim]None detected (or probe-rs/pyocd not installed)[/dim]")
 
     console.print("[bold]DFU Devices:[/bold]")
     if summary.dfu_devices:
         for line in summary.dfu_devices:
-            console.print(f"  {line}")
+            console.print(f"  {line}", markup=False)
     else:
         console.print("  [dim]None detected[/dim]")
 
     console.print("[bold]Serial Ports:[/bold]")
     if summary.serial_ports:
         for dev, desc in summary.serial_ports:
-            console.print(f"  {dev} — {desc}")
+            console.print(f"  {dev} — {desc}", markup=False)
     else:
         console.print("  [dim]None detected[/dim]")

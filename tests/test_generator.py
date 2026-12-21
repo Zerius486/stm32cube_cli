@@ -144,6 +144,7 @@ def test_render_h7_and_f1_templates(tmp_path: Path) -> None:
 
     assert "__HAL_RCC_FDCAN_CLK_ENABLE();" in periph_c
     assert "HAL_RS485Ex_Init(&huart1, UART_DE_POLARITY_HIGH, 0, 0)" in periph_c
+    assert "__attribute__((weak)) void Error_Handler(void)" in periph_c
     assert "board_pre_init();" in periph_c
     assert "HAL_UART_IRQHandler(&huart1);" in it_c
     assert "HAL_FDCAN_IRQHandler(&hfdcan1);" in it_c
