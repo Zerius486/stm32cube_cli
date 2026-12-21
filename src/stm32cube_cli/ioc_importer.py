@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from stm32cube_cli.chip_db import ChipInfo, get_chip_info
+from stm32cube_cli.clock_solver import solve_clock
 from stm32cube_cli.config import (
     AdcConfig,
     BuildConfig,
@@ -25,7 +26,7 @@ from stm32cube_cli.config import (
     TimConfig,
     UartConfig,
 )
-from stm32cube_cli.generator import init_project
+from stm32cube_cli.generator import CAN_BAUD_TOLERANCE, _can_clock_hz, init_project
 
 _PIN_PREFIX_RE = re.compile(r"^(P[A-K](?:1[0-5]|[0-9]))(?:$|[-_(])")
 _ARITH_RE = re.compile(r"^\s*(0x[0-9a-fA-F]+|\d+)\s*([+-])\s*(0x[0-9a-fA-F]+|\d+)\s*$")
@@ -641,6 +642,26 @@ def import_ioc(ioc_path: Path, chip_override: ChipInfo | None = None) -> IocImpo
             sjw=sjw,
             irq=irq_en,
         )
+
+    # Warn if imported manual CAN timing deviates from solved default clock
+    try:
+        solved_clk = solve_clock(chip, clock_cfg)
+    except ValueError:
+        solved_clk = None
+    if solved_clk is not None:
+        for inst, c in cans.items():
+            if c.prescaler is not None and c.seg1 is not None and c.seg2 is not None:
+                is_fdcan = inst.startswith("FDCAN")
+                can_clk_hz, clk_src = _can_clock_hz(solved_clk, is_fdcan, chip.series)
+                actual_baud = can_clk_hz / (c.prescaler * (1 + c.seg1 + c.seg2))
+                rel_err = abs(actual_baud - c.baud) / c.baud
+                if rel_err > CAN_BAUD_TOLERANCE:
+                    err_pct = (actual_baud - c.baud) / c.baud * 100.0
+                    warnings.append(
+                        f"{inst} manual timing (prescaler={c.prescaler}, seg1={c.seg1}, seg2={c.seg2}) "
+                        f"produces {actual_baud:.2f} bps on {clk_src}={can_clk_hz / 1e6:.3f} MHz "
+                        f"({err_pct:+.2f}% vs baud={c.baud}); remove manual timing or set [clock].pllq."
+                    )
 
     # ADCs
     adcs: dict[str, AdcConfig] = {}

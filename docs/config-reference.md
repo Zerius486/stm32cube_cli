@@ -198,12 +198,14 @@ irq = false
 tx = "PD1"
 rx = "PD0"
 baud = 1000000
-# prescaler = 3         # 可选显式位时序覆盖
-# seg1 = 29
-# seg2 = 10
-# sjw = 10
+# prescaler = 4         # 可选显式位时序覆盖；任意显式项与 baud 偏差 > ±1% 时 `stm32 gen` 直接报错
+# seg1 = 15
+# seg2 = 4
+# sjw = 1
 irq = true
 ```
+
+> **位时序一致性校验**：显式指定 `prescaler` / `seg1` / `seg2` 任意一项时，生成器会按实际 CAN 内核时钟（H7 FDCAN 为 `PLL1Q`，其余为 `PCLK1`）反算波特率并校验寄存器范围与 `sjw <= seg2` / `sjw <= seg1`；偏差超过 `±1%` 直接报错阻断生成。纯自动求解时若受限于时钟无法达到 `±1%`，则在输出中打印警告。
 
 ### 5.7 ADC (`[peripherals.adc.<INSTANCE>]`)
 

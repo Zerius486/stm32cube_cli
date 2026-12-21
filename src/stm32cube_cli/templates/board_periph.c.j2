@@ -466,7 +466,7 @@ static void board_can_init(void)
     {{ c.handle }}.Instance = {{ c.instance }};
     {{ c.handle }}.Init.Prescaler = {{ c.prescaler }};
     {{ c.handle }}.Init.Mode = CAN_MODE_NORMAL;
-    {{ c.handle }}.Init.SyncJumpWidth = CAN_SJW_1TQ;
+    {{ c.handle }}.Init.SyncJumpWidth = CAN_SJW_{{ c.sjw }}TQ;
     {{ c.handle }}.Init.TimeSeg1 = CAN_BS1_{{ c.seg1 }}TQ;
     {{ c.handle }}.Init.TimeSeg2 = CAN_BS2_{{ c.seg2 }}TQ;
     {{ c.handle }}.Init.TimeTriggeredMode = DISABLE;

@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -18,7 +19,7 @@ from stm32cube_cli.chip_db import (
     validate_pins,
 )
 from stm32cube_cli.clock_solver import ClockSolution, solve_clock
-from stm32cube_cli.config import Stm32Config, load_config
+from stm32cube_cli.config import CanConfig, Stm32Config, load_config
 from stm32cube_cli.packs import (
     SeriesPacks,
     ensure_series_packs,
@@ -30,6 +31,7 @@ from stm32cube_cli.packs import (
 _HAL_MODULE_DEFINE_RE = re.compile(
     r"^(\s*)(?:/\*\s*)?#define\s+(HAL_[A-Z0-9_]+_MODULE_ENABLED)\b.*$"
 )
+CAN_BAUD_TOLERANCE = 0.01
 
 
 @dataclass(frozen=True)
@@ -40,6 +42,7 @@ class GenerateResult:
     clock: ClockSolution
     cmsis_device_macro: str
     packs: SeriesPacks
+    warnings: list[str] = field(default_factory=list)
 
 
 def _jinja_env() -> Environment:
@@ -105,21 +108,118 @@ def _find_exti_irq(chip: ChipInfo, pin_num: int) -> str | None:
     return None
 
 
-def _compute_can_timing(clock_hz: int, baud: int, is_fdcan: bool) -> tuple[int, int, int, int]:
+def _can_clock_hz(clock: ClockSolution, is_fdcan: bool, series: str) -> tuple[float, str]:
+    """Return (kernel_clock_hz, source_label) for a CAN/FDCAN peripheral."""
+    if is_fdcan and series == "h7":
+        return (clock.input_hz * clock.plln) / (clock.pllm * clock.pllq), "PLL1Q"
+    return float(clock.pclk1_hz), "PCLK1"
+
+
+def _compute_can_timing(clock_hz: float, baud: int, is_fdcan: bool) -> tuple[int, int, int, int]:
     """Compute a valid (prescaler, seg1, seg2, sjw) tuple for target CAN baud rate."""
+    max_presc = 512 if is_fdcan else 1024
+    max_seg1 = 256 if is_fdcan else 16
+    max_seg2 = 128 if is_fdcan else 8
+
     for tq_total in (20, 16, 10, 8):
-        if clock_hz % (baud * tq_total) == 0:
-            prescaler = clock_hz // (baud * tq_total)
+        ideal_p = clock_hz / (baud * tq_total)
+        rounded_p = round(ideal_p)
+        if 1 <= rounded_p <= max_presc and abs(ideal_p - rounded_p) < 1e-9:
             seg1 = int(round((tq_total - 1) * 0.75))
             seg2 = (tq_total - 1) - seg1
-            if seg1 >= 2 and seg2 >= 1 and prescaler >= 1:
-                return prescaler, seg1, seg2, 1
-    # Nearest integer approximation with 10 TQ
-    tq_total = 10 if not is_fdcan else 16
-    prescaler = max(1, round(clock_hz / (baud * tq_total)))
-    seg1 = int(round((tq_total - 1) * 0.75))
-    seg2 = max(1, (tq_total - 1) - seg1)
+            if 2 <= seg1 <= max_seg1 and 1 <= seg2 <= max_seg2:
+                return int(rounded_p), seg1, seg2, 1
+
+    # Nearest integer approximation across legal TQ range
+    tq_range = range(8, 41) if is_fdcan else range(8, 26)
+    preferred_tq = 16 if is_fdcan else 10
+    best: tuple[float, int, int, int, int] | None = None
+    for tq_total in tq_range:
+        seg1 = int(round((tq_total - 1) * 0.75))
+        seg2 = (tq_total - 1) - seg1
+        if not (2 <= seg1 <= max_seg1 and 1 <= seg2 <= max_seg2):
+            continue
+        ideal_p = clock_hz / (baud * tq_total)
+        cand_prescs = {
+            max(1, min(max_presc, math.floor(ideal_p))),
+            max(1, min(max_presc, math.ceil(ideal_p))),
+        }
+        for presc in cand_prescs:
+            actual_baud = clock_hz / (presc * tq_total)
+            rel_err = abs(actual_baud - baud) / baud
+            score = (rel_err, abs(tq_total - preferred_tq), presc)
+            if best is None or score < best[:3]:
+                best = (*score, seg1, seg2)
+
+    if best is not None:
+        _, _, presc, seg1, seg2 = best
+        return presc, seg1, seg2, 1
+
+    tq_total = preferred_tq
+    prescaler = max(1, min(max_presc, round(clock_hz / (baud * tq_total))))
+    seg1 = min(max_seg1, int(round((tq_total - 1) * 0.75)))
+    seg2 = max(1, min(max_seg2, (tq_total - 1) - seg1))
     return prescaler, seg1, seg2, 1
+
+
+def resolve_can_timing(
+    instance: str,
+    can_cfg: CanConfig,
+    can_clk_hz: float,
+    clk_source: str,
+    is_fdcan: bool,
+) -> tuple[int, int, int, int, float, str | None]:
+    """Resolve and validate CAN/FDCAN bit timing against hardware limits and declared baud rate."""
+    auto_presc, auto_seg1, auto_seg2, _ = _compute_can_timing(can_clk_hz, can_cfg.baud, is_fdcan)
+    has_manual = any(v is not None for v in (can_cfg.prescaler, can_cfg.seg1, can_cfg.seg2))
+
+    presc = can_cfg.prescaler if can_cfg.prescaler is not None else auto_presc
+    seg1 = can_cfg.seg1 if can_cfg.seg1 is not None else auto_seg1
+    seg2 = can_cfg.seg2 if can_cfg.seg2 is not None else auto_seg2
+    sjw = can_cfg.sjw
+
+    if is_fdcan:
+        kind = "FDCAN"
+        max_presc, max_seg1, max_seg2, max_sjw = 512, 256, 128, 128
+    else:
+        kind = "bxCAN"
+        max_presc, max_seg1, max_seg2, max_sjw = 1024, 16, 8, 4
+
+    if not (1 <= presc <= max_presc):
+        raise ValueError(f"{instance} ({kind}) prescaler={presc} is out of hardware range 1..{max_presc}")
+    if not (1 <= seg1 <= max_seg1):
+        raise ValueError(f"{instance} ({kind}) seg1={seg1} is out of hardware range 1..{max_seg1}")
+    if not (1 <= seg2 <= max_seg2):
+        raise ValueError(f"{instance} ({kind}) seg2={seg2} is out of hardware range 1..{max_seg2}")
+    if not (1 <= sjw <= max_sjw):
+        raise ValueError(f"{instance} ({kind}) sjw={sjw} is out of hardware range 1..{max_sjw}")
+    if sjw > seg2:
+        raise ValueError(f"{instance} ({kind}) sjw={sjw} exceeds seg2={seg2} (must satisfy sjw <= seg2)")
+    if sjw > seg1:
+        raise ValueError(f"{instance} ({kind}) sjw={sjw} exceeds seg1={seg1} (must satisfy sjw <= seg1)")
+
+    tq_total = 1 + seg1 + seg2
+    actual_baud = can_clk_hz / (presc * tq_total)
+    rel_err = abs(actual_baud - can_cfg.baud) / can_cfg.baud
+    err_pct = (actual_baud - can_cfg.baud) / can_cfg.baud * 100.0
+
+    warning: str | None = None
+    if has_manual and rel_err > CAN_BAUD_TOLERANCE:
+        raise ValueError(
+            f"{instance} manual bit timing mismatch: prescaler={presc}, seg1={seg1}, seg2={seg2} "
+            f"({tq_total} TQ) on {clk_source}={can_clk_hz / 1e6:.3f} MHz produces "
+            f"{actual_baud:.2f} bps ({err_pct:+.2f}% vs declared baud={can_cfg.baud}, limit ±{CAN_BAUD_TOLERANCE * 100:.1f}%). "
+            f"Fix by removing manual prescaler/seg1/seg2 to auto-solve, adjusting [clock] / pllq or timing values, "
+            f"or updating baud to match."
+        )
+    if not has_manual and rel_err > CAN_BAUD_TOLERANCE:
+        warning = (
+            f"{instance} auto-computed bit timing (prescaler={presc}, seg1={seg1}, seg2={seg2}, "
+            f"{tq_total} TQ) on {clk_source}={can_clk_hz / 1e6:.3f} MHz produces "
+            f"{actual_baud:.2f} bps ({err_pct:+.2f}% vs target baud={can_cfg.baud})."
+        )
+
+    return presc, seg1, seg2, sjw, actual_baud, warning
 
 
 def determine_enabled_hal_modules(config: Stm32Config, chip: ChipInfo) -> set[str]:
@@ -350,6 +450,7 @@ def generate_project(
         clock=clock,
         cmsis_device_macro=cmsis_macro,
         packs=packs,
+        warnings=ctx["warnings"],
     )
 
 
@@ -503,6 +604,7 @@ def _build_template_context(
 ) -> dict[str, Any]:
     series = chip.series
     startup_irqs = parse_startup_irq_handlers(startup_asm) if startup_asm.is_file() else {}
+    warnings: list[str] = []
     irq_handlers: list[dict[str, str]] = []
     seen_irq_handlers: set[str] = set()
 
@@ -794,17 +896,12 @@ def _build_template_context(
         tx_af = chip.find_pin_af(periph.name, "TX", c.tx)
         rx_af = chip.find_pin_af(periph.name, "RX", c.rx)
 
-        if is_fdcan and series == "h7":
-            vco_out = (clock.input_hz // clock.pllm) * clock.plln
-            can_clk_hz = vco_out // clock.pllq
-        else:
-            can_clk_hz = clock.pclk1_hz
-
-        presc, seg1, seg2, sjw = _compute_can_timing(can_clk_hz, c.baud, is_fdcan)
-        presc = c.prescaler if c.prescaler is not None else presc
-        seg1 = c.seg1 if c.seg1 is not None else seg1
-        seg2 = c.seg2 if c.seg2 is not None else seg2
-        sjw = c.sjw
+        can_clk_hz, clk_source = _can_clock_hz(clock, is_fdcan, series)
+        presc, seg1, seg2, sjw, _, can_warning = resolve_can_timing(
+            periph.name, c, can_clk_hz, clk_source, is_fdcan
+        )
+        if can_warning:
+            warnings.append(can_warning)
 
         it0_irq = resolve_irq_base(periph.interrupts.get("IT0", f"{periph.name}_IT0"), startup_irqs)
         rx0_irq = resolve_irq_base(periph.interrupts.get("RX0", f"{periph.name}_RX0"), startup_irqs)
@@ -916,4 +1013,5 @@ def _build_template_context(
         "extra_defines": config.build.extra_defines,
         "extra_cflags": config.build.extra_cflags,
         "use_printf_float": config.build.use_printf_float,
+        "warnings": warnings,
     }

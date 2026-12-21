@@ -146,6 +146,8 @@ def _run_gen(project_dir: Optional[Path], refresh_packs: bool) -> None:
     )
     if clk.is_fallback_hsi:
         console.print("  [yellow]Note:[/yellow] Using generic HSI fallback clock for this series.")
+    for warn in res.warnings:
+        console.print(f"  [yellow]Warning:[/yellow] {warn}")
     console.print(
         f"  Packs: cmsis-core={res.packs.cmsis_core_version}, "
         f"device={res.packs.cmsis_device_version}, hal={res.packs.hal_driver_version}"

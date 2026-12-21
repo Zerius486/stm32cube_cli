@@ -176,6 +176,7 @@ Dma.UART5_RX.0.FIFOMode=DMA_FIFOMODE_DISABLE
     assert cfg.peripherals.can["FDCAN1"].prescaler == 3
     assert any("FreeRTOS" in w for w in res.warnings)
     assert any("CORTEX_M7" in w for w in res.warnings)
+    assert any("FDCAN1 manual timing" in w and "-33.33%" in w for w in res.warnings)
 
 
 def test_import_external_ioc_via_env() -> None:
