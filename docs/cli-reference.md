@@ -10,7 +10,8 @@
 | :--- | :--- | :--- |
 | `stm32 doctor` | 检查 `arm-none-eabi-*`、`cmake`、`ninja`、`git` 及各烧录后端 | 无 |
 | `stm32 init [DIR]` | 初始化零 Cube 工程骨架 | `--mcu/-m`（必填）、`--name/-n`、`--clock`（`hse`/`hsi`）、`--hse`、`--sysclk`、`--cpp`、`--force/-f` |
-| `stm32 gen` | 校验芯片引脚/DMA/时钟并生成 `generated/` | `--dir/-C`、`--refresh-packs`（别名 `generate`） |
+| `stm32 check` | 无副作用静态体检（无需拉取 HAL 包），打印外设频率/采样点、NVIC 优先级与 DMA 占用表 | `--dir/-C` |
+| `stm32 gen` | 校验芯片引脚/DMA/时钟并增量生成 `generated/`（自动清理过期产物） | `--dir/-C`、`--refresh-packs`（别名 `generate`） |
 | `stm32 import-ioc <FILE.ioc>` | 将 CubeMX `.ioc` 转为 `stm32.toml` 或完整新工程 | `--output/-o`、`--init-dir/-d`、`--force/-f` |
 
 ---

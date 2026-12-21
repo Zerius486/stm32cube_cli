@@ -178,7 +178,7 @@ fifo = true
 scl = "PB6"
 sda = "PB7"
 speed_hz = 400000
-# timing = 0x00B03FDB   # H7/G4 (I2C v2) 可显式指定 Timing 寄存器值
+# timing = 0x00B03FDB   # H7/G4 (I2C v2) 默认按 PCLK1 自动求解 TIMINGR；也可显式指定并自动校验偏差
 irq = false
 irq_priority = 5        # 0..15（同时作用于 EV 与 ER 中断）
 # 支持 .dma.rx / .dma.tx
@@ -217,11 +217,14 @@ irq_priority = 5        # 0..15（作用于 FDCAN IT0 或 bxCAN RX0）
 ```toml
 [peripherals.adc.ADC1]
 resolution = 12         # 12 | 10 | 8 | 6
-channels = { 0 = "PA0", 1 = "PA1" }
+# continuous = true     # 可选；省略时仅 circular DMA 默认为 true
+channels = { 4 = "PC4", 15 = "PA3" } # 多通道自动开启 Scan 与 NbrOfConversion；H7 自动匹配 INP* 信号
 
 [peripherals.adc.ADC1.dma]
-mode = "circular"
+mode = "circular"       # H7 自动设置 ADC_CONVERSIONDATA_DMA_CIRCULAR / _DMA_ONESHOT
 ```
+
+> **用户态异常与黑匣子接管**：生成的 `Error_Handler()`、`board_pre_init()` 与 `stm32_it.c` 中的系统异常/Fault 处理函数（`NMI`/`HardFault`/`MemManage`/`BusFault`/`UsageFault`/`DebugMon`）均为 `__attribute__((weak))`，业务代码可直接定义强符号接管。
 
 ---
 

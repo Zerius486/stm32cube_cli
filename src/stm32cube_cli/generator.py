@@ -47,6 +47,16 @@ class GenerateResult:
     files_removed: list[Path] = field(default_factory=list)
 
 
+@dataclass(frozen=True)
+class CheckResult:
+    chip: ChipInfo
+    clock: ClockSolution
+    periph_summary: list[tuple[str, str, str]]
+    nvic_summary: list[tuple[int, str, str]]
+    dma_summary: list[tuple[str, str, str, str, int]]
+    warnings: list[str] = field(default_factory=list)
+
+
 def _jinja_env() -> Environment:
     return Environment(
         loader=PackageLoader("stm32cube_cli", "templates"),
@@ -441,6 +451,27 @@ def get_chip_info_safe(mcu: str) -> ChipInfo:
     return get_chip_info(mcu)
 
 
+def check_project(project_root: Path) -> CheckResult:
+    """Validate stm32.toml (pins, clock, CAN/I2C timing, DMA, NVIC, linker) without writing files or fetching packs."""
+    toml_path = project_root / "stm32.toml"
+    if not toml_path.is_file():
+        raise FileNotFoundError(f"Missing stm32.toml in {project_root}")
+
+    config = load_config(toml_path)
+    chip = get_chip_info_safe(config.project.mcu)
+    validate_pins(chip, config)
+    clock = solve_clock(chip, config.clock)
+    ctx = _build_template_context(config=config, chip=chip, clock=clock)
+    return CheckResult(
+        chip=chip,
+        clock=clock,
+        periph_summary=ctx["periph_summary"],
+        nvic_summary=ctx["nvic_summary"],
+        dma_summary=ctx["dma_summary"],
+        warnings=ctx["warnings"],
+    )
+
+
 def generate_project(
     project_root: Path,
     refresh_packs: bool = False,
@@ -679,15 +710,22 @@ def _build_template_context(
     config: Stm32Config,
     chip: ChipInfo,
     clock: ClockSolution,
-    packs: SeriesPacks,
-    cmsis_macro: str,
-    startup_asm: Path,
-    system_c: Path,
-    hal_sources: list[Path],
+    packs: SeriesPacks | None = None,
+    cmsis_macro: str = "",
+    startup_asm: Path | None = None,
+    system_c: Path | None = None,
+    hal_sources: list[Path] | None = None,
 ) -> dict[str, Any]:
     series = chip.series
-    startup_irqs = parse_startup_irq_handlers(startup_asm) if startup_asm.is_file() else {}
+    startup_irqs = (
+        parse_startup_irq_handlers(startup_asm)
+        if startup_asm is not None and startup_asm.is_file()
+        else {}
+    )
     warnings: list[str] = []
+    periph_summary: list[tuple[str, str, str]] = []
+    nvic_summary: list[tuple[int, str, str]] = []
+    dma_summary: list[tuple[str, str, str, str, int]] = []
     irq_handlers: list[dict[str, Any]] = []
     irq_handlers_map: dict[str, dict[str, Any]] = {}
     nvic_priorities: dict[str, tuple[int, str]] = {}
@@ -712,6 +750,7 @@ def _build_template_context(
                 f"while '{owner}' sets irq_priority={priority}. Shared IRQ vectors must use the same irq_priority."
             )
         nvic_priorities[key] = (priority, owner)
+        nvic_summary.append((priority, f"{irq_base}_IRQn", owner))
 
     # Linker regions & custom sections
     primary_flash, extra_flashes, primary_ram, extra_rams, custom_sections = _resolve_linker_layout(chip, config)
@@ -743,8 +782,17 @@ def _build_template_context(
     resolved_dmas = resolve_dma_assignments(chip, config)
     dma_ctx_list = [_dma_to_ctx(d, startup_irqs) for d in resolved_dmas]
     dma_by_owner: dict[str, list[dict[str, Any]]] = {}
-    for d_ctx in dma_ctx_list:
+    for d, d_ctx in zip(resolved_dmas, dma_ctx_list):
         dma_by_owner.setdefault(d_ctx["owner_periph"], []).append(d_ctx)
+        dma_summary.append(
+            (
+                d_ctx["instance_macro"],
+                f"{d_ctx['owner_periph']}.{d_ctx['signal']}",
+                d.config.mode,
+                d.config.data_width,
+                d_ctx["irq_priority"],
+            )
+        )
         if d_ctx["irq"]:
             _register_nvic_priority(
                 d_ctx["irq_base"],
@@ -875,6 +923,9 @@ def _build_template_context(
                 "dmas": dma_by_owner.get(periph.name, []),
             }
         )
+        periph_summary.append(
+            (periph.name, "UART", f"{u.baud} bps ({u.mode}{', RS485' if u.rs485_de else ''})")
+        )
 
     # SPI
     spis: list[dict[str, Any]] = []
@@ -918,6 +969,17 @@ def _build_template_context(
                 "irq_priority": s.irq_priority,
                 "dmas": dma_by_owner.get(periph.name, []),
             }
+        )
+        if series == "h7" and periph.name in ("SPI1", "SPI2", "SPI3"):
+            spi_clk = (clock.input_hz * clock.plln) / (clock.pllm * clock.pllq)
+        elif series == "h7" and periph.name in ("SPI4", "SPI5", "SPI6"):
+            spi_clk = float(clock.pclk2_hz)
+        else:
+            spi_bus = str(periph.rcc.get("bus_clock", "PCLK1")).upper()
+            spi_clk = float(clock.pclk2_hz if "PCLK2" in spi_bus else clock.pclk1_hz)
+        sck_hz = spi_clk / s.prescaler
+        periph_summary.append(
+            (periph.name, "SPI", f"SCK={sck_hz / 1e6:.3f} MHz (/{s.prescaler}, {s.mode})")
         )
 
     # I2C
@@ -975,6 +1037,12 @@ def _build_template_context(
                 "dmas": dma_by_owner.get(periph.name, []),
             }
         )
+        i2c_detail = (
+            f"SCL≈{actual_i2c_hz / 1e3:.1f} kHz (TIMINGR=0x{timing_val:08X})"
+            if version != "v1"
+            else f"SCL≈{actual_i2c_hz / 1e3:.1f} kHz (target {ic.speed_hz / 1e3:.0f} kHz)"
+        )
+        periph_summary.append((periph.name, "I2C", i2c_detail))
 
     # TIM
     tims: list[dict[str, Any]] = []
@@ -1021,6 +1089,21 @@ def _build_template_context(
                 "irq_priority": t.irq_priority,
             }
         )
+        tim_bus = str(periph.rcc.get("bus_clock", "PCLK1")).upper()
+        if "PCLK2" in tim_bus:
+            tim_pclk, tim_apb_div = clock.pclk2_hz, clock.apb2_div
+        else:
+            tim_pclk, tim_apb_div = clock.pclk1_hz, clock.apb1_div
+        tim_clk = tim_pclk * (1 if tim_apb_div == 1 else 2)
+        tim_freq = tim_clk / ((t.prescaler + 1) * (t.period + 1))
+        tim_mode = "PWM" if ch_list else "Base"
+        periph_summary.append(
+            (
+                periph.name,
+                f"TIM ({tim_mode})",
+                f"{tim_freq:.2f} Hz (clk={tim_clk / 1e6:.1f} MHz, PSC={t.prescaler}, ARR={t.period})",
+            )
+        )
 
     # CAN / FDCAN
     cans: list[dict[str, Any]] = []
@@ -1042,11 +1125,20 @@ def _build_template_context(
         rx_af = chip.find_pin_af(periph.name, "RX", c.rx)
 
         can_clk_hz, clk_source = _can_clock_hz(clock, is_fdcan, series)
-        presc, seg1, seg2, sjw, _, can_warning = resolve_can_timing(
+        presc, seg1, seg2, sjw, actual_baud, can_warning = resolve_can_timing(
             periph.name, c, can_clk_hz, clk_source, is_fdcan
         )
         if can_warning:
             warnings.append(can_warning)
+        sp_pct = (1 + seg1) / (1 + seg1 + seg2) * 100.0
+        baud_err_pct = (actual_baud - c.baud) / c.baud * 100.0
+        periph_summary.append(
+            (
+                periph.name,
+                "FDCAN" if is_fdcan else "CAN",
+                f"{actual_baud:.0f} bps ({baud_err_pct:+.2f}%, SP={sp_pct:.1f}%, {clk_source}={can_clk_hz / 1e6:.2f} MHz)",
+            )
+        )
 
         it0_irq = resolve_irq_base(periph.interrupts.get("IT0", f"{periph.name}_IT0"), startup_irqs)
         rx0_irq = resolve_irq_base(periph.interrupts.get("RX0", f"{periph.name}_RX0"), startup_irqs)
@@ -1128,15 +1220,28 @@ def _build_template_context(
                 "dmas": dma_by_owner.get(periph.name, []),
             }
         )
+        periph_summary.append(
+            (
+                periph.name,
+                "ADC",
+                f"{len(ch_list)}ch {a.resolution}b ({'scan' if scan_enabled else 'single'}, "
+                f"{'cont' if continuous else 'oneshot'}"
+                f"{', DMA-' + dma_mode if dma_mode else ''})",
+            )
+        )
 
-    include_dirs = [
-        packs.cmsis_core_include.as_posix(),
-        packs.cmsis_device_include.as_posix(),
-        packs.hal_driver_include.as_posix(),
-    ]
-    legacy_inc = packs.hal_driver_include / "Legacy"
-    if legacy_inc.is_dir():
-        include_dirs.append(legacy_inc.as_posix())
+    include_dirs: list[str] = []
+    if packs is not None:
+        include_dirs = [
+            packs.cmsis_core_include.as_posix(),
+            packs.cmsis_device_include.as_posix(),
+            packs.hal_driver_include.as_posix(),
+        ]
+        legacy_inc = packs.hal_driver_include / "Legacy"
+        if legacy_inc.is_dir():
+            include_dirs.append(legacy_inc.as_posix())
+
+    nvic_summary.sort(key=lambda item: (item[0], item[1], item[2]))
 
     return {
         "chip": chip,
@@ -1173,9 +1278,9 @@ def _build_template_context(
         "adcs": adcs,
         "irq_handlers": irq_handlers,
         "target_flags": " ".join(chip.gcc_cpu_flags),
-        "hal_sources": [p.as_posix() for p in hal_sources],
-        "system_c_path": system_c.as_posix(),
-        "startup_asm_path": startup_asm.as_posix(),
+        "hal_sources": [p.as_posix() for p in (hal_sources or [])],
+        "system_c_path": system_c.as_posix() if system_c is not None else "",
+        "startup_asm_path": startup_asm.as_posix() if startup_asm is not None else "",
         "include_dirs": include_dirs,
         "cmsis_device_macro": cmsis_macro,
         "hse_hz": config.clock.hse_hz,
@@ -1183,4 +1288,7 @@ def _build_template_context(
         "extra_cflags": config.build.extra_cflags,
         "use_printf_float": config.build.use_printf_float,
         "warnings": warnings,
+        "periph_summary": periph_summary,
+        "nvic_summary": nvic_summary,
+        "dma_summary": dma_summary,
     }

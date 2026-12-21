@@ -17,7 +17,7 @@ from stm32cube_cli.chip_db import get_chip_info, search_chips
 from stm32cube_cli.config import Stm32Config, load_config
 from stm32cube_cli.doctor import check_environment
 from stm32cube_cli.flasher import list_probes, run_debug_session, run_erase, run_flash, run_reset
-from stm32cube_cli.generator import generate_project, init_project
+from stm32cube_cli.generator import check_project, generate_project, init_project
 from stm32cube_cli.ioc_importer import import_ioc_to_dir
 from stm32cube_cli.monitor import run_monitor
 from stm32cube_cli.packs import clean_cached_packs, ensure_series_packs, list_cached_packs
@@ -162,6 +162,59 @@ def _run_gen(project_dir: Optional[Path], refresh_packs: bool) -> None:
         if res.files_removed:
             summary += f", {len(res.files_removed)} removed"
         console.print(summary)
+
+
+@app.command()
+def check(
+    project_dir: Optional[Path] = typer.Option(None, "--dir", "-C", help="Project directory."),
+) -> None:
+    """Validate stm32.toml and print peripheral timing, NVIC priority, and DMA summaries without writing files."""
+    root = (project_dir or find_project_root()).resolve()
+    try:
+        res = check_project(root)
+    except Exception as exc:
+        _fail(str(exc))
+
+    clk = res.clock
+    console.print(f"[green]Check passed[/green] for [bold]{res.chip.name}[/bold]")
+    console.print(
+        f"  Clock: SYSCLK={clk.sysclk_hz/1e6:.2f} MHz | HCLK={clk.hclk_hz/1e6:.2f} MHz | "
+        f"PCLK1={clk.pclk1_hz/1e6:.2f} MHz | PCLK2={clk.pclk2_hz/1e6:.2f} MHz"
+    )
+    if clk.is_fallback_hsi:
+        console.print("  [yellow]Note:[/yellow] Using generic HSI fallback clock for this series.")
+
+    if res.periph_summary:
+        p_table = Table(title="Peripheral Clocks & Timing")
+        p_table.add_column("Instance", style="bold")
+        p_table.add_column("Type")
+        p_table.add_column("Effective Timing / Mode")
+        for inst, kind, detail in res.periph_summary:
+            p_table.add_row(inst, kind, rich_escape(detail))
+        console.print(p_table)
+
+    if res.nvic_summary:
+        n_table = Table(title="NVIC Priority Map")
+        n_table.add_column("Prio", justify="right", style="cyan")
+        n_table.add_column("IRQn", style="bold")
+        n_table.add_column("Owner")
+        for prio, irqn, owner in res.nvic_summary:
+            n_table.add_row(str(prio), irqn, rich_escape(owner))
+        console.print(n_table)
+
+    if res.dma_summary:
+        d_table = Table(title="DMA Assignments")
+        d_table.add_column("Stream / Channel", style="bold")
+        d_table.add_column("Owner")
+        d_table.add_column("Mode")
+        d_table.add_column("Width")
+        d_table.add_column("IRQ Prio", justify="right")
+        for stream, owner, mode, width, prio in res.dma_summary:
+            d_table.add_row(stream, rich_escape(owner), mode, width, str(prio))
+        console.print(d_table)
+
+    for warn in res.warnings:
+        console.print(f"  [yellow]Warning:[/yellow] {rich_escape(warn)}")
 
 
 @app.command()

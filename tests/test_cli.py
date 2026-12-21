@@ -8,7 +8,10 @@ from typer.testing import CliRunner
 
 from stm32cube_cli import cli as cli_mod
 from stm32cube_cli.config import ProjectConfig, Stm32Config
+from stm32cube_cli.clock_solver import solve_clock
+from stm32cube_cli.chip_db import ChipInfo, MemoryRegion
 from stm32cube_cli.flasher import ProbeSummary
+from stm32cube_cli.generator import CheckResult
 from stm32cube_cli.ioc_importer import IocImportResult
 
 runner = CliRunner()
@@ -64,3 +67,36 @@ def test_probe_list_preserves_brackets(monkeypatch) -> None:
     assert "[0483:374e]" in result.output
     assert "[0483:df11]" in result.output
     assert "[STLink]" in result.output
+
+
+def test_check_command_renders_summary_tables(tmp_path: Path, monkeypatch) -> None:
+    chip = ChipInfo(
+        name="STM32H723VG",
+        family="STM32H7",
+        line="STM32H723/733",
+        core_name="cm7",
+        memory_regions=[
+            MemoryRegion("FLASH", "flash", 0x08000000, 1048576),
+            MemoryRegion("DTCM", "ram", 0x20000000, 131072),
+        ],
+        peripherals={},
+        interrupts={},
+    )
+    fake_res = CheckResult(
+        chip=chip,
+        clock=solve_clock(chip, Stm32Config(project=ProjectConfig(name="demo", mcu="STM32H723VG")).clock),
+        periph_summary=[("FDCAN1", "FDCAN", "1000000 bps (+0.00%, SP=80.0%, PLL1Q=80.00 MHz)")],
+        nvic_summary=[(2, "FDCAN1_IT0_IRQn", "can.FDCAN1")],
+        dma_summary=[("DMA1_Stream0", "USART1.RX", "circular", "byte", 5)],
+        warnings=["check [clock] escaped"],
+    )
+    monkeypatch.setattr(cli_mod, "check_project", lambda _root: fake_res)
+    result = runner.invoke(cli_mod.app, ["check", "--dir", str(tmp_path)])
+    assert result.exit_code == 0
+    assert "Peripheral Clocks & Timing" in result.output
+    assert "FDCAN1" in result.output
+    assert "NVIC Priority Map" in result.output
+    assert "FDCAN1_IT0_IRQn" in result.output
+    assert "DMA Assignments" in result.output
+    assert "DMA1_Stream0" in result.output
+    assert "[clock]" in result.output
