@@ -749,3 +749,99 @@ def test_g4_fdcan_clock_selection_render(tmp_path: Path) -> None:
     periph_c = _jinja_env().get_template("board_periph.c.j2").render(**ctx)
     assert "PeriphClkInitStruct.PeriphClockSelection = RCC_PERIPHCLK_FDCAN;" in periph_c
     assert "PeriphClkInitStruct.FdcanClockSelection = RCC_FDCANCLKSOURCE_PCLK1;" in periph_c
+
+
+def test_generate_project_incremental_and_stale_cleanup(tmp_path: Path, monkeypatch) -> None:
+    import os
+    import time
+    from stm32cube_cli import generator as gen_mod
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    toml = proj / "stm32.toml"
+    toml.write_text(
+        """
+[project]
+name = "inc"
+mcu = "STM32H723VG"
+
+[hal]
+timebase = "TIM6"
+""",
+        encoding="utf-8",
+    )
+
+    packs_dir = tmp_path / "packs"
+    packs_dir.mkdir()
+    (packs_dir / "stm32h7xx_hal_conf_template.h").write_text(
+        "#define HAL_MODULE_ENABLED\n#define HSE_VALUE ((uint32_t)25000000)\n#define TICK_INT_PRIORITY 0U\n",
+        encoding="utf-8",
+    )
+    (packs_dir / "stm32h7xx_hal.c").write_text("// stub", encoding="utf-8")
+    startup = packs_dir / "startup_stm32h723xx.s"
+    startup.write_text(".word TIM6_DAC_IRQHandler\n", encoding="utf-8")
+    system_c = packs_dir / "system_stm32h7xx.c"
+    system_c.write_text("// stub", encoding="utf-8")
+
+    chip = ChipInfo(
+        name="STM32H723VG",
+        family="STM32H7",
+        line="STM32H723/733",
+        core_name="cm7",
+        memory_regions=[
+            MemoryRegion("FLASH", "flash", 0x08000000, 1048576),
+            MemoryRegion("DTCM", "ram", 0x20000000, 131072),
+        ],
+        peripherals={
+            "TIM6": PeripheralInfo(
+                name="TIM6",
+                address=0x40001000,
+                kind="timer",
+                version="v1",
+                block="TIM_BASIC",
+                interrupts={"UP": "TIM6_DAC"},
+                rcc={"bus_clock": "PCLK1", "enable": {"field": "TIM6EN"}},
+            )
+        },
+        interrupts={"TIM6_DAC": 54},
+    )
+    monkeypatch.setattr(gen_mod, "get_chip_info_safe", lambda _mcu: chip)
+    monkeypatch.setattr(gen_mod, "ensure_series_packs", lambda *a, **kw: _dummy_packs(packs_dir))
+    monkeypatch.setattr(gen_mod, "resolve_device_files", lambda _p, _m: ("STM32H723xx", startup, system_c))
+
+    res1 = gen_mod.generate_project(proj)
+    tb_file = proj / "generated" / "hal_timebase_tim.c"
+    assert tb_file.is_file()
+    assert len(res1.files_written) == 9
+    assert res1.files_unchanged == []
+
+    # Backdate mtime to prove unchanged files are not rewritten
+    old_ts = time.time() - 10.0
+    periph_file = proj / "generated" / "board_periph.c"
+    os.utime(periph_file, (old_ts, old_ts))
+    mtime_before = periph_file.stat().st_mtime
+
+    res2 = gen_mod.generate_project(proj)
+    assert res2.files_written == []
+    assert len(res2.files_unchanged) == 9
+    assert periph_file.stat().st_mtime == mtime_before
+
+    # Switch back to SysTick and add a stale hal_conf from another series
+    stale_conf = proj / "generated" / "stm32f4xx_hal_conf.h"
+    stale_conf.write_text("// stale", encoding="utf-8")
+    toml.write_text(
+        """
+[project]
+name = "inc"
+mcu = "STM32H723VG"
+
+[hal]
+timebase = "SysTick"
+""",
+        encoding="utf-8",
+    )
+    res3 = gen_mod.generate_project(proj)
+    assert not tb_file.exists()
+    assert not stale_conf.exists()
+    assert tb_file in res3.files_removed
+    assert stale_conf in res3.files_removed

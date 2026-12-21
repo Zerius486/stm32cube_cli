@@ -2,7 +2,8 @@
 
 from pathlib import Path
 
-from stm32cube_cli.packs import match_device_macro, parse_device_macros
+from stm32cube_cli import packs as packs_mod
+from stm32cube_cli.packs import _download_repo, match_device_macro, parse_device_macros
 
 
 def test_match_device_macros() -> None:
@@ -29,3 +30,21 @@ def test_parse_device_macros_from_header(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     assert parse_device_macros(hdr) == ["STM32H743xx", "STM32H723xx", "STM32H750xx"]
+
+
+def test_download_repo_prefers_highest_cached_tag_offline(tmp_path: Path, monkeypatch) -> None:
+    repo = "stm32h7xx-hal-driver"
+    for ver in ("v1.9.0", "v1.11.7"):
+        d = tmp_path / repo / ver
+        d.mkdir(parents=True)
+        (d / "marker.txt").write_text(ver, encoding="utf-8")
+
+    monkeypatch.setattr(packs_mod, "get_packs_cache_dir", lambda: tmp_path)
+
+    def _no_network(_repo: str) -> str:
+        raise AssertionError("resolve_latest_tag should not be called when cache exists")
+
+    monkeypatch.setattr(packs_mod, "resolve_latest_tag", _no_network)
+    tag, path = _download_repo(repo, version=None, refresh=False)
+    assert tag == "v1.11.7"
+    assert path == tmp_path / repo / "v1.11.7"

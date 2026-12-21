@@ -157,6 +157,11 @@ def _run_gen(project_dir: Optional[Path], refresh_packs: bool) -> None:
         f"  Packs: cmsis-core={res.packs.cmsis_core_version}, "
         f"device={res.packs.cmsis_device_version}, hal={res.packs.hal_driver_version}"
     )
+    if res.files_unchanged or res.files_removed:
+        summary = f"  Files: {len(res.files_written)} updated, {len(res.files_unchanged)} unchanged"
+        if res.files_removed:
+            summary += f", {len(res.files_removed)} removed"
+        console.print(summary)
 
 
 @app.command()

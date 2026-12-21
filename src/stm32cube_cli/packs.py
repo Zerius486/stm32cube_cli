@@ -121,8 +121,26 @@ def _safe_extract_tar_gz(archive_path: Path, dest_dir: Path) -> None:
                         shutil.copyfileobj(src, out)
 
 
+def _find_cached_latest_tag(repo: str) -> tuple[str, Path] | None:
+    """Return the highest semver non-empty cached version directory for repo, if any."""
+    repo_root = get_packs_cache_dir() / repo
+    if not repo_root.is_dir():
+        return None
+    candidates = [d for d in repo_root.iterdir() if d.is_dir() and any(d.iterdir())]
+    if not candidates:
+        return None
+    candidates.sort(key=lambda d: _parse_semver_key(d.name))
+    best = candidates[-1]
+    return best.name, best
+
+
 def _download_repo(repo: str, version: str | None = None, refresh: bool = False) -> tuple[str, Path]:
     """Download and cache a modular ST GitHub repository."""
+    if version is None and not refresh:
+        cached = _find_cached_latest_tag(repo)
+        if cached is not None:
+            return cached
+
     tag = version or resolve_latest_tag(repo)
     packs_root = get_packs_cache_dir()
     target_dir = packs_root / repo / tag

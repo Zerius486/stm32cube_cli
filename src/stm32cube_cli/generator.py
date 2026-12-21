@@ -43,6 +43,8 @@ class GenerateResult:
     cmsis_device_macro: str
     packs: SeriesPacks
     warnings: list[str] = field(default_factory=list)
+    files_unchanged: list[Path] = field(default_factory=list)
+    files_removed: list[Path] = field(default_factory=list)
 
 
 def _jinja_env() -> Environment:
@@ -503,9 +505,24 @@ def generate_project(
         rendered[gen_dir / "hal_timebase_tim.c"] = env.get_template("hal_timebase_tim.c.j2").render(**ctx)
 
     written: list[Path] = []
+    unchanged: list[Path] = []
     for path, content in rendered.items():
+        if path.is_file() and path.read_text(encoding="utf-8") == content:
+            unchanged.append(path)
+            continue
         path.write_text(content, encoding="utf-8")
         written.append(path)
+
+    removed: list[Path] = []
+    stale_tb = gen_dir / "hal_timebase_tim.c"
+    if not ctx["has_tim_timebase"] and stale_tb.is_file():
+        stale_tb.unlink()
+        removed.append(stale_tb)
+    expected_conf = f"stm32{chip.series}xx_hal_conf.h"
+    for stale_conf in sorted(gen_dir.glob("stm32*xx_hal_conf.h")):
+        if stale_conf.name != expected_conf:
+            stale_conf.unlink()
+            removed.append(stale_conf)
 
     return GenerateResult(
         output_dir=gen_dir,
@@ -515,6 +532,8 @@ def generate_project(
         cmsis_device_macro=cmsis_macro,
         packs=packs,
         warnings=ctx["warnings"],
+        files_unchanged=unchanged,
+        files_removed=removed,
     )
 
 
