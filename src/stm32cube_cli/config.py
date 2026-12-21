@@ -223,6 +223,7 @@ class AdcConfig(_StrictModel):
 
     channels: dict[int, str] = Field(default_factory=dict)
     resolution: Literal[12, 10, 8, 6] = 12
+    continuous: bool | None = None
     dma: DmaChannelConfig | None = None
 
     @field_validator("channels", mode="before")

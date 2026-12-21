@@ -4,12 +4,21 @@ from pathlib import Path
 
 import pytest
 
-from stm32cube_cli.chip_db import ChipInfo, MemoryRegion, PeripheralInfo, PinMuxOption
+from stm32cube_cli.chip_db import (
+    ChipDmaChannel,
+    ChipInfo,
+    MemoryRegion,
+    PeripheralDmaOption,
+    PeripheralInfo,
+    PinMuxOption,
+)
 from stm32cube_cli.clock_solver import solve_clock
 from stm32cube_cli.config import CanConfig, Stm32Config
 from stm32cube_cli.generator import (
     _build_template_context,
     _jinja_env,
+    compute_i2c_v2_timing,
+    decode_i2c_v2_speed_hz,
     determine_enabled_hal_modules,
     patch_hal_conf,
     resolve_can_timing,
@@ -575,3 +584,168 @@ def test_shared_exti_vector_and_conflicts(tmp_path: Path) -> None:
             system_c=tmp_path / "system.c",
             hal_sources=[],
         )
+
+
+def test_h7_adc_multichannel_and_dma_modes(tmp_path: Path) -> None:
+    chip = ChipInfo(
+        name="STM32H723VG",
+        family="STM32H7",
+        line="STM32H723/733",
+        core_name="cm7",
+        memory_regions=[
+            MemoryRegion("FLASH", "flash", 0x08000000, 1048576),
+            MemoryRegion("DTCM", "ram", 0x20000000, 131072),
+        ],
+        dma_channels=[ChipDmaChannel("DMA1_CH0", "DMA1", 0, "DMAMUX1")],
+        peripherals={
+            "ADC1": PeripheralInfo(
+                name="ADC1",
+                address=0x40022000,
+                kind="adc",
+                version="v3",
+                block="ADC",
+                pins=[PinMuxOption("PC4", "INP4", None), PinMuxOption("PA3", "INP15", None)],
+                dma_options=[PeripheralDmaOption("ADC1", dmamux="DMAMUX1", request=9)],
+                rcc={"enable": {"field": "ADC12EN"}},
+            )
+        },
+        interrupts={"DMA1_STR0": 11},
+    )
+    packs = _dummy_packs(tmp_path)
+    env = _jinja_env()
+
+    cfg_circ = Stm32Config.model_validate(
+        {
+            "project": {"name": "adc_circ", "mcu": "STM32H723VG"},
+            "peripherals": {
+                "adc": {
+                    "ADC1": {
+                        "channels": {4: "PC4", 15: "PA3"},
+                        "dma": {"mode": "circular"},
+                    }
+                }
+            },
+        }
+    )
+    ctx_circ = _build_template_context(
+        config=cfg_circ,
+        chip=chip,
+        clock=solve_clock(chip, cfg_circ.clock),
+        packs=packs,
+        cmsis_macro="STM32H723xx",
+        startup_asm=tmp_path / "missing.s",
+        system_c=tmp_path / "system.c",
+        hal_sources=[],
+    )
+    periph_circ = env.get_template("board_periph.c.j2").render(**ctx_circ)
+    assert "hadc1.Init.ScanConvMode = ADC_SCAN_ENABLE;" in periph_circ
+    assert "hadc1.Init.ContinuousConvMode = ENABLE;" in periph_circ
+    assert "hadc1.Init.NbrOfConversion = 2;" in periph_circ
+    assert "hadc1.Init.ConversionDataManagement = ADC_CONVERSIONDATA_DMA_CIRCULAR;" in periph_circ
+    assert "hadc1.Init.EOCSelection = ADC_EOC_SEQ_CONV;" in periph_circ
+
+    cfg_normal = Stm32Config.model_validate(
+        {
+            "project": {"name": "adc_norm", "mcu": "STM32H723VG"},
+            "peripherals": {
+                "adc": {
+                    "ADC1": {
+                        "channels": {4: "PC4"},
+                        "dma": {"mode": "normal"},
+                    }
+                }
+            },
+        }
+    )
+    ctx_normal = _build_template_context(
+        config=cfg_normal,
+        chip=chip,
+        clock=solve_clock(chip, cfg_normal.clock),
+        packs=packs,
+        cmsis_macro="STM32H723xx",
+        startup_asm=tmp_path / "missing.s",
+        system_c=tmp_path / "system.c",
+        hal_sources=[],
+    )
+    periph_normal = env.get_template("board_periph.c.j2").render(**ctx_normal)
+    assert "hadc1.Init.ConversionDataManagement = ADC_CONVERSIONDATA_DMA_ONESHOT;" in periph_normal
+    assert "hadc1.Init.ContinuousConvMode = DISABLE;" in periph_normal
+
+
+def test_i2c_v2_timing_solver_and_manual_warning(tmp_path: Path) -> None:
+    for clk_hz, speed_hz in ((120_000_000, 100_000), (120_000_000, 400_000), (170_000_000, 400_000)):
+        timing, actual_hz = compute_i2c_v2_timing(clk_hz, speed_hz)
+        assert abs(actual_hz - speed_hz) / speed_hz < 0.02
+        assert abs(decode_i2c_v2_speed_hz(clk_hz, timing) - actual_hz) < 1e-6
+        assert 0 <= ((timing >> 28) & 0xF) <= 15
+        assert 0 <= ((timing >> 20) & 0xF) <= 15
+        assert 0 <= ((timing >> 16) & 0xF) <= 15
+        assert 0 <= ((timing >> 8) & 0xFF) <= 255
+        assert 0 <= (timing & 0xFF) <= 255
+
+    chip = _make_full_h7_chip()
+    cfg_warn = Stm32Config.model_validate(
+        {
+            "project": {"name": "i2c_warn", "mcu": "STM32H723ZG"},
+            "peripherals": {
+                "i2c": {"I2C1": {"scl": "PB6", "sda": "PB7", "speed_hz": 400_000, "timing": 0x10909CEC}}
+            },
+        }
+    )
+    ctx_warn = _build_template_context(
+        config=cfg_warn,
+        chip=chip,
+        clock=solve_clock(chip, cfg_warn.clock),
+        packs=_dummy_packs(tmp_path),
+        cmsis_macro="STM32H723xx",
+        startup_asm=tmp_path / "missing.s",
+        system_c=tmp_path / "system.c",
+        hal_sources=[],
+    )
+    assert any("I2C1 manual timing=0x10909CEC" in w for w in ctx_warn["warnings"])
+
+
+def test_g4_fdcan_clock_selection_render(tmp_path: Path) -> None:
+    chip = ChipInfo(
+        name="STM32G431CB",
+        family="STM32G4",
+        line="STM32G431",
+        core_name="cm4",
+        memory_regions=[
+            MemoryRegion("FLASH", "flash", 0x08000000, 131072),
+            MemoryRegion("SRAM", "ram", 0x20000000, 32768),
+        ],
+        peripherals={
+            "FDCAN1": PeripheralInfo(
+                name="FDCAN1",
+                address=0x40006400,
+                kind="can",
+                version="fdcan_v1",
+                block="FDCAN",
+                pins=[PinMuxOption("PA12", "TX", 9), PinMuxOption("PA11", "RX", 9)],
+                interrupts={"IT0": "FDCAN1_IT0"},
+                rcc={"enable": {"field": "FDCANEN"}},
+            )
+        },
+        interrupts={"FDCAN1_IT0": 21},
+    )
+    cfg = Stm32Config.model_validate(
+        {
+            "project": {"name": "g4can", "mcu": "STM32G431CB"},
+            "clock": {"source": "hse", "hse_hz": 24_000_000},
+            "peripherals": {"can": {"FDCAN1": {"tx": "PA12", "rx": "PA11", "baud": 1_000_000}}},
+        }
+    )
+    ctx = _build_template_context(
+        config=cfg,
+        chip=chip,
+        clock=solve_clock(chip, cfg.clock),
+        packs=_dummy_packs(tmp_path, series="g4"),
+        cmsis_macro="STM32G431xx",
+        startup_asm=tmp_path / "missing.s",
+        system_c=tmp_path / "system.c",
+        hal_sources=[],
+    )
+    periph_c = _jinja_env().get_template("board_periph.c.j2").render(**ctx)
+    assert "PeriphClkInitStruct.PeriphClockSelection = RCC_PERIPHCLK_FDCAN;" in periph_c
+    assert "PeriphClkInitStruct.FdcanClockSelection = RCC_FDCANCLKSOURCE_PCLK1;" in periph_c

@@ -487,15 +487,15 @@ static void board_can_init(void)
 void HAL_FDCAN_MspInit(FDCAN_HandleTypeDef *hfdcan)
 {
     GPIO_InitTypeDef GPIO_InitStruct = {0};
-{% if series == "h7" %}
+{% if series in ("h7", "g4") %}
     RCC_PeriphCLKInitTypeDef PeriphClkInitStruct = {0};
 {% endif %}
 {% for c in cans if c.is_fdcan %}
     {{ "if" if loop.first else "else if" }} (hfdcan->Instance == {{ c.instance }})
     {
-{% if series == "h7" %}
+{% if series in ("h7", "g4") %}
         PeriphClkInitStruct.PeriphClockSelection = RCC_PERIPHCLK_FDCAN;
-        PeriphClkInitStruct.FdcanClockSelection = RCC_FDCANCLKSOURCE_PLL;
+        PeriphClkInitStruct.FdcanClockSelection = {{ "RCC_FDCANCLKSOURCE_PLL" if series == "h7" else "RCC_FDCANCLKSOURCE_PCLK1" }};
         if (HAL_RCCEx_PeriphCLKConfig(&PeriphClkInitStruct) != HAL_OK)
         {
             Error_Handler();
@@ -584,36 +584,52 @@ static void board_adc_init(void)
 {% if series == "h7" %}
     {{ a.handle }}.Init.ClockPrescaler = ADC_CLOCK_ASYNC_DIV2;
     {{ a.handle }}.Init.Resolution = ADC_RESOLUTION_{{ a.resolution }}B;
-    {{ a.handle }}.Init.ScanConvMode = ADC_SCAN_DISABLE;
-    {{ a.handle }}.Init.EOCSelection = ADC_EOC_SINGLE_CONV;
+    {{ a.handle }}.Init.ScanConvMode = {{ "ADC_SCAN_ENABLE" if a.scan_enabled else "ADC_SCAN_DISABLE" }};
+    {{ a.handle }}.Init.EOCSelection = {{ a.eoc_selection }};
     {{ a.handle }}.Init.LowPowerAutoWait = DISABLE;
-    {{ a.handle }}.Init.ContinuousConvMode = DISABLE;
-    {{ a.handle }}.Init.NbrOfConversion = 1;
+    {{ a.handle }}.Init.ContinuousConvMode = {{ "ENABLE" if a.continuous else "DISABLE" }};
+    {{ a.handle }}.Init.NbrOfConversion = {{ a.nbr_of_conversion }};
     {{ a.handle }}.Init.DiscontinuousConvMode = DISABLE;
     {{ a.handle }}.Init.ExternalTrigConv = ADC_SOFTWARE_START;
     {{ a.handle }}.Init.ExternalTrigConvEdge = ADC_EXTERNALTRIGCONVEDGE_NONE;
-    {{ a.handle }}.Init.ConversionDataManagement = ADC_CONVERSIONDATA_DR;
+    {{ a.handle }}.Init.ConversionDataManagement = {{ a.h7_conv_data_mgmt }};
     {{ a.handle }}.Init.Overrun = ADC_OVR_DATA_PRESERVED;
     {{ a.handle }}.Init.LeftBitShift = ADC_LEFTBITSHIFT_NONE;
     {{ a.handle }}.Init.OversamplingMode = DISABLE;
+{% elif series == "g4" %}
+    {{ a.handle }}.Init.ClockPrescaler = ADC_CLOCK_SYNC_PCLK_DIV4;
+    {{ a.handle }}.Init.Resolution = ADC_RESOLUTION_{{ a.resolution }}B;
+    {{ a.handle }}.Init.DataAlign = ADC_DATAALIGN_RIGHT;
+    {{ a.handle }}.Init.ScanConvMode = {{ "ADC_SCAN_ENABLE" if a.scan_enabled else "ADC_SCAN_DISABLE" }};
+    {{ a.handle }}.Init.EOCSelection = {{ a.eoc_selection }};
+    {{ a.handle }}.Init.LowPowerAutoWait = DISABLE;
+    {{ a.handle }}.Init.ContinuousConvMode = {{ "ENABLE" if a.continuous else "DISABLE" }};
+    {{ a.handle }}.Init.NbrOfConversion = {{ a.nbr_of_conversion }};
+    {{ a.handle }}.Init.DiscontinuousConvMode = DISABLE;
+    {{ a.handle }}.Init.ExternalTrigConv = ADC_SOFTWARE_START;
+    {{ a.handle }}.Init.ExternalTrigConvEdge = ADC_EXTERNALTRIGCONVEDGE_NONE;
+    {{ a.handle }}.Init.DMAContinuousRequests = {{ "ENABLE" if a.dma_continuous else "DISABLE" }};
+    {{ a.handle }}.Init.Overrun = ADC_OVR_DATA_PRESERVED;
+    {{ a.handle }}.Init.OversamplingMode = DISABLE;
 {% elif series == "f1" %}
-    {{ a.handle }}.Init.ScanConvMode = ADC_SCAN_DISABLE;
-    {{ a.handle }}.Init.ContinuousConvMode = DISABLE;
+    {{ a.handle }}.Init.ScanConvMode = {{ "ADC_SCAN_ENABLE" if a.scan_enabled else "ADC_SCAN_DISABLE" }};
+    {{ a.handle }}.Init.ContinuousConvMode = {{ "ENABLE" if a.continuous else "DISABLE" }};
     {{ a.handle }}.Init.DiscontinuousConvMode = DISABLE;
     {{ a.handle }}.Init.ExternalTrigConv = ADC_SOFTWARE_START;
     {{ a.handle }}.Init.DataAlign = ADC_DATAALIGN_RIGHT;
-    {{ a.handle }}.Init.NbrOfConversion = 1;
+    {{ a.handle }}.Init.NbrOfConversion = {{ a.nbr_of_conversion }};
 {% else %}
     {{ a.handle }}.Init.ClockPrescaler = ADC_CLOCK_SYNC_PCLK_DIV4;
     {{ a.handle }}.Init.Resolution = ADC_RESOLUTION_{{ a.resolution }}B;
-    {{ a.handle }}.Init.ScanConvMode = DISABLE;
-    {{ a.handle }}.Init.ContinuousConvMode = DISABLE;
+    {{ a.handle }}.Init.ScanConvMode = {{ "ENABLE" if a.scan_enabled else "DISABLE" }};
+    {{ a.handle }}.Init.ContinuousConvMode = {{ "ENABLE" if a.continuous else "DISABLE" }};
     {{ a.handle }}.Init.DiscontinuousConvMode = DISABLE;
     {{ a.handle }}.Init.ExternalTrigConvEdge = ADC_EXTERNALTRIGCONVEDGE_NONE;
     {{ a.handle }}.Init.ExternalTrigConv = ADC_SOFTWARE_START;
     {{ a.handle }}.Init.DataAlign = ADC_DATAALIGN_RIGHT;
-    {{ a.handle }}.Init.NbrOfConversion = 1;
-    {{ a.handle }}.Init.EOCSelection = ADC_EOC_SINGLE_CONV;
+    {{ a.handle }}.Init.NbrOfConversion = {{ a.nbr_of_conversion }};
+    {{ a.handle }}.Init.DMAContinuousRequests = {{ "ENABLE" if a.dma_continuous else "DISABLE" }};
+    {{ a.handle }}.Init.EOCSelection = {{ a.eoc_selection }};
 {% endif %}
     if (HAL_ADC_Init(&{{ a.handle }}) != HAL_OK)
     {

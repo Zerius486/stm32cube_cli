@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import shutil
+import socket
 import subprocess
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -87,6 +89,8 @@ def build_flash_argv(
         cmd = ["probe-rs", "download", "--chip", mcu, "--speed", str(speed_khz)]
         if verify:
             cmd.append("--verify")
+        if artifact.suffix.lower() == ".bin":
+            cmd.extend(["--binary-format", "bin", "--base-address", f"0x{address:08X}"])
         cmd.append(str(artifact))
         return cmd
 
@@ -257,6 +261,29 @@ def list_probes() -> ProbeSummary:
     return ProbeSummary(swd_probes=swd, dfu_devices=dfu, serial_ports=serials)
 
 
+def _wait_for_tcp_port(
+    host: str,
+    port: int,
+    timeout_s: float = 5.0,
+    proc: subprocess.Popen | None = None,
+) -> bool:
+    """Wait until a TCP port accepts connections, failing fast if proc exits early."""
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if proc is not None and proc.poll() is not None:
+            stderr = ""
+            if proc.stderr is not None:
+                stderr = proc.stderr.read().strip()
+            detail = f": {stderr}" if stderr else ""
+            raise RuntimeError(f"GDB server exited early (code {proc.returncode}){detail}")
+        try:
+            with socket.create_connection((host, port), timeout=0.2):
+                return True
+        except OSError:
+            time.sleep(0.1)
+    return False
+
+
 def run_debug_session(
     elf_path: Path,
     backend: str = "auto",
@@ -292,6 +319,8 @@ def run_debug_session(
 
     server = subprocess.Popen(srv_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
     try:
+        if not _wait_for_tcp_port("127.0.0.1", port, timeout_s=5.0, proc=server):
+            raise RuntimeError(f"Timed out waiting for GDB server on 127.0.0.1:{port}")
         subprocess.run(
             [gdb, str(elf_path), "-ex", f"target extended-remote 127.0.0.1:{port}"],
             check=False,

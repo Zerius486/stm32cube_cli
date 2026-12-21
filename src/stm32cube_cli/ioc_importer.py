@@ -316,6 +316,8 @@ def render_stm32_toml(cfg: Stm32Config) -> str:
     for inst, a in cfg.peripherals.adc.items():
         lines.append(f"[peripherals.adc.{inst}]")
         lines.append(f"resolution = {a.resolution}")
+        if a.continuous is not None:
+            lines.append(f"continuous = {'true' if a.continuous else 'false'}")
         if a.channels:
             ch_str = ", ".join(f'{ch} = {_toml_str(pin)}' for ch, pin in sorted(a.channels.items()))
             lines.append(f"channels = {{ {ch_str} }}")
@@ -708,7 +710,7 @@ def import_ioc(ioc_path: Path, chip_override: ChipInfo | None = None) -> IocImpo
         p_map = periph_pins.get(inst, {})
         channels: dict[int, str] = {}
         for sig_name, pin in p_map.items():
-            m = re.match(r"^IN(\d+)$", sig_name)
+            m = re.match(r"^INP?(\d+)$", sig_name)
             if m:
                 channels[int(m.group(1))] = pin
         if not channels:

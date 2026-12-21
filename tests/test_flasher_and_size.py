@@ -1,8 +1,12 @@
 """Tests for flasher command construction and ELF/LD size parsing."""
 
+import io
+import socket
 from pathlib import Path
 
-from stm32cube_cli.flasher import build_erase_argv, build_flash_argv, build_reset_argv
+import pytest
+
+from stm32cube_cli.flasher import _wait_for_tcp_port, build_erase_argv, build_flash_argv, build_reset_argv
 from stm32cube_cli.size_analyzer import parse_ld_memory_regions, parse_nm_output, parse_size_a_output
 
 
@@ -21,6 +25,19 @@ def test_flasher_argv_builders(tmp_path: Path) -> None:
         "4000",
         "--verify",
         str(elf),
+    ]
+    assert build_flash_argv("probe-rs", bin_file, mcu="STM32H723ZG", address=0x08000000) == [
+        "probe-rs",
+        "download",
+        "--chip",
+        "STM32H723ZG",
+        "--speed",
+        "4000",
+        "--binary-format",
+        "bin",
+        "--base-address",
+        "0x08000000",
+        str(bin_file),
     ]
     assert build_flash_argv("openocd", elf, mcu="STM32F407VG", probe="stlink", verify=True) == [
         "openocd",
@@ -93,3 +110,21 @@ MEMORY
         ("DTCMRAM", "ram", 128 * 1024),
         ("RAM_D1", "ram", 320 * 1024),
     ]
+
+
+def test_wait_for_tcp_port_ready_and_early_exit() -> None:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        port = srv.getsockname()[1]
+        assert _wait_for_tcp_port("127.0.0.1", port, timeout_s=1.0) is True
+
+    class _DeadProc:
+        returncode = 2
+        stderr = io.StringIO("probe open failed")
+
+        def poll(self):
+            return self.returncode
+
+    with pytest.raises(RuntimeError, match="probe open failed"):
+        _wait_for_tcp_port("127.0.0.1", 1, timeout_s=1.0, proc=_DeadProc())  # type: ignore[arg-type]

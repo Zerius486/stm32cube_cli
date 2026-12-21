@@ -222,6 +222,70 @@ def resolve_can_timing(
     return presc, seg1, seg2, sjw, actual_baud, warning
 
 
+def decode_i2c_v2_speed_hz(i2c_clk_hz: int, timing: int) -> float:
+    """Estimate actual I2C v2 SCL frequency (Hz) from a TIMINGR register value."""
+    presc = (timing >> 28) & 0xF
+    sclh = (timing >> 8) & 0xFF
+    scll = timing & 0xFF
+    cycles = (presc + 1) * (sclh + scll + 2) + 4
+    return i2c_clk_hz / cycles
+
+
+def compute_i2c_v2_timing(i2c_clk_hz: int, speed_hz: int) -> tuple[int, float]:
+    """Compute a valid STM32 I2C v2 TIMINGR register value and estimated SCL frequency."""
+    if speed_hz <= 100_000:
+        t_low_min, t_high_min, t_scldel_min, t_sdadel_min, low_ratio = (
+            4.7e-6,
+            4.0e-6,
+            1.25e-6,
+            0.5e-6,
+            0.55,
+        )
+    elif speed_hz <= 400_000:
+        t_low_min, t_high_min, t_scldel_min, t_sdadel_min, low_ratio = (
+            1.3e-6,
+            0.6e-6,
+            0.5e-6,
+            0.1e-6,
+            0.64,
+        )
+    else:
+        t_low_min, t_high_min, t_scldel_min, t_sdadel_min, low_ratio = (
+            0.5e-6,
+            0.26e-6,
+            0.25e-6,
+            0.0,
+            0.64,
+        )
+
+    best: tuple[float, int, int, float] | None = None
+    for presc in range(16):
+        t_presc = (presc + 1) / i2c_clk_hz
+        scldel = max(0, math.ceil(t_scldel_min / t_presc) - 1)
+        sdadel = max(0, math.ceil(t_sdadel_min / t_presc))
+        if scldel > 15 or sdadel > 15:
+            continue
+        total_ticks = round((1.0 / speed_hz - 4.0 / i2c_clk_hz) / t_presc)
+        if not (2 <= total_ticks <= 512):
+            continue
+        scll_p1 = max(math.ceil(t_low_min / t_presc), round(total_ticks * low_ratio))
+        sclh_p1 = max(math.ceil(t_high_min / t_presc), total_ticks - scll_p1)
+        if scll_p1 < 1 or sclh_p1 < 1 or scll_p1 > 256 or sclh_p1 > 256:
+            continue
+        timing = (presc << 28) | (scldel << 20) | (sdadel << 16) | ((sclh_p1 - 1) << 8) | (scll_p1 - 1)
+        actual_hz = decode_i2c_v2_speed_hz(i2c_clk_hz, timing)
+        rel_err = abs(actual_hz - speed_hz) / speed_hz
+        score = (rel_err, presc)
+        if best is None or score < best[:2]:
+            best = (*score, timing, actual_hz)
+
+    if best is not None:
+        return best[2], best[3]
+
+    legacy = 0x00B03FDB if speed_hz >= 400_000 else 0x10909CEC
+    return legacy, decode_i2c_v2_speed_hz(i2c_clk_hz, legacy)
+
+
 def determine_enabled_hal_modules(config: Stm32Config, chip: ChipInfo) -> set[str]:
     """Return the set of HAL module identifiers (e.g. 'GPIO', 'UART', 'FDCAN') to enable."""
     modules = {"MODULE", "CORTEX", "DMA", "EXTI", "FLASH", "GPIO", "PWR", "RCC"}
@@ -847,8 +911,22 @@ def _build_template_context(
         scl_af = chip.find_pin_af(periph.name, "SCL", ic.scl)
         sda_af = chip.find_pin_af(periph.name, "SDA", ic.sda)
         version = periph.version or ("v1" if series in ("f1", "f4") else "v2")
-        default_timing = 0x00B03FDB if ic.speed_hz >= 400_000 else 0x10909CEC
-        timing_val = ic.timing if ic.timing is not None else default_timing
+        if version != "v1":
+            if ic.timing is None:
+                timing_val, actual_i2c_hz = compute_i2c_v2_timing(clock.pclk1_hz, ic.speed_hz)
+            else:
+                timing_val = ic.timing
+                actual_i2c_hz = decode_i2c_v2_speed_hz(clock.pclk1_hz, timing_val)
+                rel_err = abs(actual_i2c_hz - ic.speed_hz) / ic.speed_hz
+                if rel_err > 0.20:
+                    err_pct = (actual_i2c_hz - ic.speed_hz) / ic.speed_hz * 100.0
+                    warnings.append(
+                        f"{periph.name} manual timing=0x{timing_val:08X} on PCLK1={clock.pclk1_hz / 1e6:.2f} MHz "
+                        f"estimates SCL≈{actual_i2c_hz / 1e3:.1f} kHz ({err_pct:+.1f}% vs speed_hz={ic.speed_hz})."
+                    )
+        else:
+            timing_val = ic.timing or 0
+            actual_i2c_hz = float(ic.speed_hz)
         ev_irq = resolve_irq_base(periph.interrupts.get("EV", f"{periph.name}_EV"), startup_irqs)
         er_irq = resolve_irq_base(periph.interrupts.get("ER", f"{periph.name}_ER"), startup_irqs)
         if ic.irq:
@@ -862,6 +940,7 @@ def _build_template_context(
                 "handle": handle,
                 "version": version,
                 "speed_hz": ic.speed_hz,
+                "actual_speed_hz": actual_i2c_hz,
                 "timing_hex": f"0x{timing_val:08X}U",
                 "rcc_enable": _rcc_enable_macro(periph, series),
                 "scl_port": scl_port,
@@ -999,11 +1078,31 @@ def _build_template_context(
             if port not in ports:
                 ports.append(port)
             ch_list.append({"channel": ch_num, "port": port, "pin_macro": pin_macro})
+        if len(ch_list) > 16:
+            raise ValueError(f"{periph.name} supports at most 16 regular channels (got {len(ch_list)})")
+        nbr_of_conversion = max(1, len(ch_list))
+        scan_enabled = len(ch_list) > 1
+        dma_mode = a.dma.mode if a.dma is not None else None
+        continuous = a.continuous if a.continuous is not None else (dma_mode == "circular")
+        dma_continuous = dma_mode == "circular"
+        eoc_selection = "ADC_EOC_SEQ_CONV" if scan_enabled else "ADC_EOC_SINGLE_CONV"
+        if dma_mode == "circular":
+            h7_conv_data_mgmt = "ADC_CONVERSIONDATA_DMA_CIRCULAR"
+        elif dma_mode == "normal":
+            h7_conv_data_mgmt = "ADC_CONVERSIONDATA_DMA_ONESHOT"
+        else:
+            h7_conv_data_mgmt = "ADC_CONVERSIONDATA_DR"
         adcs.append(
             {
                 "instance": periph.name,
                 "handle": handle,
                 "resolution": a.resolution,
+                "nbr_of_conversion": nbr_of_conversion,
+                "scan_enabled": scan_enabled,
+                "continuous": continuous,
+                "dma_continuous": dma_continuous,
+                "eoc_selection": eoc_selection,
+                "h7_conv_data_mgmt": h7_conv_data_mgmt,
                 "rcc_enable": _rcc_enable_macro(periph, series),
                 "ports": ports,
                 "channels": ch_list,

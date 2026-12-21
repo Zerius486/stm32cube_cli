@@ -105,3 +105,40 @@ def test_pin_af_lookup_and_conflict_detection() -> None:
     )
     with pytest.raises(ValueError, match="Pin conflict on PA9"):
         validate_pins(chip, cfg)
+
+
+def test_h7_adc_inp_pin_validation() -> None:
+    chip = ChipInfo(
+        name="STM32H723VG",
+        family="STM32H7",
+        line="STM32H723/733",
+        core_name="cm7",
+        memory_regions=[
+            MemoryRegion("FLASH", "flash", 0x08000000, 1048576),
+            MemoryRegion("DTCM", "ram", 0x20000000, 131072),
+        ],
+        peripherals={
+            "ADC1": PeripheralInfo(
+                name="ADC1",
+                address=0x40022000,
+                kind="adc",
+                version="v3",
+                block="ADC",
+                pins=[
+                    PinMuxOption("PC4", "INP4", None),
+                    PinMuxOption("PA3", "INP15", None),
+                ],
+            )
+        },
+        interrupts={},
+    )
+    cfg = Stm32Config.model_validate(
+        {
+            "project": {"name": "adc_demo", "mcu": "STM32H723VG"},
+            "peripherals": {
+                "adc": {"ADC1": {"channels": {4: "PC4", 15: "PA3"}}},
+            },
+        }
+    )
+    assignments = validate_pins(chip, cfg)
+    assert [(a.pin, a.signal) for a in assignments] == [("PC4", "INP4"), ("PA3", "INP15")]

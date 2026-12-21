@@ -456,9 +456,15 @@ def validate_pins(chip: ChipInfo, config: Stm32Config) -> list[PinAssignment]:
 
     for inst, adc in config.peripherals.adc.items():
         periph_name = inst.upper()
-        chip.get_peripheral(periph_name)
+        periph = chip.get_peripheral(periph_name)
+        avail_sigs = {o.signal.upper() for o in periph.pins}
         for ch, pin in adc.channels.items():
-            sig = f"IN{ch}"
+            if f"IN{ch}" in avail_sigs:
+                sig = f"IN{ch}"
+            elif f"INP{ch}" in avail_sigs:
+                sig = f"INP{ch}"
+            else:
+                sig = f"IN{ch}"
             af = chip.find_pin_af(periph_name, sig, pin)
             _claim(pin, f"adc.{periph_name}.{sig}", sig, af)
 
