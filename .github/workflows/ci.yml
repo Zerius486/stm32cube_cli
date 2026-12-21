@@ -43,3 +43,42 @@ jobs:
 
       - name: Run unit tests
         run: uv run --python ${{ matrix.python-version }} pytest -v
+
+  e2e-build:
+    name: E2E Build (ubuntu-latest / arm-none-eabi-gcc)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install ARM toolchain, CMake, and Ninja
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-arm-none-eabi libnewlib-arm-none-eabi cmake ninja-build
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          version: "latest"
+          enable-cache: false
+
+      - name: Set up Python 3.13
+        run: uv python install 3.13
+
+      - name: Install dependencies
+        run: uv sync --frozen --python 3.13
+
+      - name: Check toolchain environment
+        run: uv run --python 3.13 stm32 doctor
+
+      - name: Fetch STM32H723VG metadata and H7 HAL/CMSIS packs
+        run: |
+          uv run --python 3.13 stm32 chip info STM32H723VG
+          uv run --python 3.13 stm32 pack fetch h7
+
+      - name: Verify E2E prerequisites and run cross-compile test
+        run: |
+          uv run --python 3.13 python -c "from tests.test_e2e_build import _h7_e2e_ready; assert _h7_e2e_ready(), 'E2E prerequisites missing'"
+          uv run --python 3.13 pytest -v tests/test_e2e_build.py
