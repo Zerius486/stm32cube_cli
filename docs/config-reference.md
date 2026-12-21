@@ -83,9 +83,26 @@ kind = "ram"            # "ram" | "flash"
 region = "RAM_D2"
 align = 32
 noload = true
+
+# 如需在 Flash 末尾划出独立参数扇区（同时缩小主 FLASH）：
+# [linker.regions.FLASH]
+# origin = 0x08000000
+# size = 917504         # 896 KB
+# kind = "flash"
+#
+# [linker.regions.FLASH_PARAM]
+# origin = 0x080E0000
+# size = 131072         # 128 KB
+# kind = "flash"
+#
+# [linker.sections.param_store]
+# region = "FLASH_PARAM"
+# align = 4
+# noload = true
 ```
 
-- 自定义 `[linker.regions.<NAME>]` 会自动替代落入其地址范围的芯片子区间（如 `RAM_D2` 自动合并 `SRAM1` + `SRAM2`）。
+- 自定义 `[linker.regions.<NAME>]` 中 `kind = "ram"` 会自动替代落入其地址范围的芯片子区间（如 `RAM_D2` 自动合并 `SRAM1` + `SRAM2`）。
+- `kind = "flash"` 时仅 `NAME = "FLASH"` 覆写主 `FLASH`，其余名称（如 `FLASH_PARAM`）会生成额外的 `(rx)` 内存区并自动校验所有 Flash 区域互不重叠。
 - `[linker.sections.<NAME>]` 会生成 `.NAME` 输出段及起止符号 `_sNAME` / `_eNAME`。
 
 ---

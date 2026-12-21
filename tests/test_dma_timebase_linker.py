@@ -250,3 +250,72 @@ def test_startup_irq_casing_and_timebase_linker_render(tmp_path: Path) -> None:
     assert "RAM_D2 (xrw)    : ORIGIN = 0x30000000, LENGTH = 32768" in ld
     assert ".dma_buffer (NOLOAD) : ALIGN(32)" in ld
     assert "_sdma_buffer = .;" in ld
+
+
+def test_multi_flash_regions_and_overlap_error(tmp_path: Path) -> None:
+    chip = _make_h7_chip()
+    packs = SeriesPacks(
+        series="h7",
+        cmsis_core_dir=tmp_path,
+        cmsis_core_include=tmp_path,
+        cmsis_device_dir=tmp_path,
+        cmsis_device_include=tmp_path,
+        hal_driver_dir=tmp_path,
+        hal_driver_include=tmp_path,
+        hal_driver_src=tmp_path,
+        cmsis_core_version="v5.9.0",
+        cmsis_device_version="v1.10.8",
+        hal_driver_version="v1.11.7",
+    )
+    cfg = Stm32Config.model_validate(
+        {
+            "project": {"name": "flash_param", "mcu": "STM32H723VG"},
+            "linker": {
+                "regions": {
+                    "FLASH": {"origin": 0x08000000, "size": 917504, "kind": "flash"},
+                    "FLASH_PARAM": {"origin": 0x080E0000, "size": 131072, "kind": "flash"},
+                },
+                "sections": {
+                    "param_store": {"region": "FLASH_PARAM", "align": 4, "noload": True},
+                },
+            },
+        }
+    )
+    ctx = _build_template_context(
+        config=cfg,
+        chip=chip,
+        clock=solve_clock(chip, cfg.clock),
+        packs=packs,
+        cmsis_macro="STM32H723xx",
+        startup_asm=tmp_path / "missing.s",
+        system_c=tmp_path / "system.c",
+        hal_sources=[],
+    )
+    ld = _jinja_env().get_template("linker.ld.j2").render(**ctx)
+    assert "FLASH (rx)      : ORIGIN = 0x08000000, LENGTH = 917504" in ld
+    assert "FLASH_PARAM (rx) : ORIGIN = 0x080E0000, LENGTH = 131072" in ld
+    assert ld.index("FLASH (rx)") < ld.index("FLASH_PARAM (rx)")
+    assert ".param_store (NOLOAD) : ALIGN(4)" in ld
+    assert "} >FLASH_PARAM" in ld
+
+    cfg_overlap = Stm32Config.model_validate(
+        {
+            "project": {"name": "flash_bad", "mcu": "STM32H723VG"},
+            "linker": {
+                "regions": {
+                    "FLASH_PARAM": {"origin": 0x080E0000, "size": 131072, "kind": "flash"},
+                },
+            },
+        }
+    )
+    with pytest.raises(ValueError, match="Overlapping flash regions"):
+        _build_template_context(
+            config=cfg_overlap,
+            chip=chip,
+            clock=solve_clock(chip, cfg_overlap.clock),
+            packs=packs,
+            cmsis_macro="STM32H723xx",
+            startup_asm=tmp_path / "missing.s",
+            system_c=tmp_path / "system.c",
+            hal_sources=[],
+        )

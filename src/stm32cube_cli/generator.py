@@ -356,10 +356,11 @@ def generate_project(
 def _resolve_linker_layout(
     chip: ChipInfo,
     config: Stm32Config,
-) -> tuple[MemoryRegion, MemoryRegion, list[MemoryRegion], list[dict[str, Any]]]:
-    """Resolve effective FLASH, primary RAM, extra RAMs, and custom linker sections."""
+) -> tuple[MemoryRegion, list[MemoryRegion], MemoryRegion, list[MemoryRegion], list[dict[str, Any]]]:
+    """Resolve effective FLASH, extra FLASHs, primary RAM, extra RAMs, and custom linker sections."""
     linker = config.linker
     primary_flash = chip.primary_flash
+    extra_flashes: list[MemoryRegion] = []
     default_primary = chip.primary_ram
     ram_pool: list[MemoryRegion] = [default_primary, *chip.extra_ram_regions]
 
@@ -368,7 +369,13 @@ def _resolve_linker_layout(
         r_start = reg_cfg.origin
         r_end = reg_cfg.origin + reg_cfg.size
         if reg_cfg.kind == "flash":
-            primary_flash = MemoryRegion(name="FLASH", kind="flash", address=r_start, size=reg_cfg.size)
+            if clean_name == "FLASH":
+                primary_flash = MemoryRegion(name="FLASH", kind="flash", address=r_start, size=reg_cfg.size)
+            elif clean_name == "RAM":
+                raise ValueError("Flash region cannot be named 'RAM'")
+            else:
+                extra_flashes = [r for r in extra_flashes if r.name.upper() != clean_name]
+                extra_flashes.append(MemoryRegion(name=clean_name, kind="flash", address=r_start, size=reg_cfg.size))
             continue
         # Remove regions covered by or matching the custom RAM region
         filtered: list[MemoryRegion] = []
@@ -380,6 +387,15 @@ def _resolve_linker_layout(
             filtered.append(existing)
         filtered.append(MemoryRegion(name=clean_name, kind="ram", address=r_start, size=reg_cfg.size))
         ram_pool = sorted(filtered, key=lambda r: r.address)
+
+    extra_flashes = sorted(extra_flashes, key=lambda r: r.address)
+    all_flashes = sorted([primary_flash, *extra_flashes], key=lambda r: r.address)
+    for a, b in zip(all_flashes, all_flashes[1:]):
+        if a.address + a.size > b.address:
+            raise ValueError(
+                f"Overlapping flash regions '{a.name}' (0x{a.address:08X}..0x{a.address + a.size:08X}) "
+                f"and '{b.name}' (0x{b.address:08X}..0x{b.address + b.size:08X})"
+            )
 
     if linker.primary_ram:
         target = linker.primary_ram.strip().upper()
@@ -398,6 +414,8 @@ def _resolve_linker_layout(
         "RAM": "RAM",
         primary_ram.name.upper(): "RAM",
     }
+    for f in extra_flashes:
+        region_lookup[f.name.upper()] = f.name
     for r in extra_rams:
         region_lookup[r.name.upper()] = r.name
 
@@ -406,7 +424,9 @@ def _resolve_linker_layout(
         clean_sec = sec_name.strip().lstrip(".")
         target_reg = region_lookup.get(sec_cfg.region.strip().upper())
         if target_reg is None:
-            avail = ", ".join(sorted({"FLASH", "RAM", primary_ram.name, *(r.name for r in extra_rams)}))
+            avail = ", ".join(
+                sorted({"FLASH", "RAM", primary_ram.name, *(f.name for f in extra_flashes), *(r.name for r in extra_rams)})
+            )
             raise ValueError(
                 f"Linker section '.{clean_sec}' references unknown region '{sec_cfg.region}'. Available: {avail}"
             )
@@ -420,7 +440,7 @@ def _resolve_linker_layout(
             }
         )
 
-    return primary_flash, primary_ram, extra_rams, custom_sections
+    return primary_flash, extra_flashes, primary_ram, extra_rams, custom_sections
 
 
 def _dma_to_ctx(d: ResolvedDma, startup_irqs: dict[str, str]) -> dict[str, Any]:
@@ -495,7 +515,7 @@ def _build_template_context(
         return exact_base
 
     # Linker regions & custom sections
-    primary_flash, primary_ram, extra_rams, custom_sections = _resolve_linker_layout(chip, config)
+    primary_flash, extra_flashes, primary_ram, extra_rams, custom_sections = _resolve_linker_layout(chip, config)
 
     # HAL Timebase
     tb_upper = config.hal.timebase.strip().upper()
@@ -865,6 +885,7 @@ def _build_template_context(
         "timebase_rcc_enable": timebase_rcc_enable,
         "timebase_apb": timebase_apb,
         "primary_flash": primary_flash,
+        "extra_flashes": extra_flashes,
         "primary_ram": primary_ram,
         "extra_rams": extra_rams,
         "custom_sections": custom_sections,
