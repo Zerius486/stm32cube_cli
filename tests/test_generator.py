@@ -408,3 +408,160 @@ def test_can_manual_timing_validation_and_auto_solve(tmp_path: Path) -> None:
         True,
     )
     assert warn is not None and "auto-computed bit timing" in warn
+
+
+def test_peripheral_irq_priorities_and_bxcan_sjw_render(tmp_path: Path) -> None:
+    chip = _make_full_h7_chip()
+    cfg = Stm32Config.model_validate(
+        {
+            "project": {"name": "prio", "mcu": "STM32H723ZG"},
+            "peripherals": {
+                "gpio": {"btn": {"pin": "PC13", "mode": "exti_falling", "irq_priority": 1}},
+                "spi": {"SPI1": {"sck": "PA5", "irq": True, "irq_priority": 2}},
+                "i2c": {"I2C1": {"scl": "PB6", "sda": "PB7", "irq": True, "irq_priority": 3}},
+                "tim": {
+                    "TIM2": {"period": 999, "irq": True, "irq_priority": 4},
+                    "TIM3": {"period": 999, "channels": {1: "PB4"}, "irq": True, "irq_priority": 6},
+                },
+                "can": {"FDCAN1": {"tx": "PD1", "rx": "PD0", "baud": 1_000_000, "irq": True, "irq_priority": 7}},
+            },
+        }
+    )
+    ctx = _build_template_context(
+        config=cfg,
+        chip=chip,
+        clock=solve_clock(chip, cfg.clock),
+        packs=_dummy_packs(tmp_path),
+        cmsis_macro="STM32H723xx",
+        startup_asm=tmp_path / "missing.s",
+        system_c=tmp_path / "system.c",
+        hal_sources=[],
+    )
+    periph_c = _jinja_env().get_template("board_periph.c.j2").render(**ctx)
+    assert "HAL_NVIC_SetPriority(EXTI15_10_IRQn, 1, 0);" in periph_c
+    assert "HAL_NVIC_SetPriority(SPI1_IRQn, 2, 0);" in periph_c
+    assert "HAL_NVIC_SetPriority(I2C1_EV_IRQn, 3, 0);" in periph_c
+    assert "HAL_NVIC_SetPriority(I2C1_ER_IRQn, 3, 0);" in periph_c
+    assert "HAL_NVIC_SetPriority(TIM2_IRQn, 4, 0);" in periph_c
+    assert "HAL_NVIC_SetPriority(TIM3_IRQn, 6, 0);" in periph_c
+    assert "HAL_NVIC_SetPriority(FDCAN1_IT0_IRQn, 7, 0);" in periph_c
+
+    # bxCAN SJW and custom irq_priority
+    f4_chip = _make_f4_can_chip()
+    f4_cfg = Stm32Config.model_validate(
+        {
+            "project": {"name": "f4can", "mcu": "STM32F407VG"},
+            "clock": {"source": "hse", "hse_hz": 8_000_000, "sysclk_hz": 168_000_000},
+            "peripherals": {
+                "can": {
+                    "CAN1": {
+                        "tx": "PD1",
+                        "rx": "PD0",
+                        "baud": 1_000_000,
+                        "prescaler": 3,
+                        "seg1": 11,
+                        "seg2": 2,
+                        "sjw": 2,
+                        "irq": True,
+                        "irq_priority": 8,
+                    }
+                }
+            },
+        }
+    )
+    f4_ctx = _build_template_context(
+        config=f4_cfg,
+        chip=f4_chip,
+        clock=solve_clock(f4_chip, f4_cfg.clock),
+        packs=_dummy_packs(tmp_path, series="f4"),
+        cmsis_macro="STM32F407xx",
+        startup_asm=tmp_path / "missing.s",
+        system_c=tmp_path / "system.c",
+        hal_sources=[],
+    )
+    f4_periph_c = _jinja_env().get_template("board_periph.c.j2").render(**f4_ctx)
+    assert "SyncJumpWidth = CAN_SJW_2TQ;" in f4_periph_c
+    assert "HAL_NVIC_SetPriority(CAN1_RX0_IRQn, 8, 0);" in f4_periph_c
+
+
+def test_shared_exti_vector_and_conflicts(tmp_path: Path) -> None:
+    chip = _make_full_h7_chip()
+    packs = _dummy_packs(tmp_path)
+
+    # Matching priority on shared EXTI9_5 aggregates both callbacks and emits NVIC once
+    cfg_shared = Stm32Config.model_validate(
+        {
+            "project": {"name": "exti", "mcu": "STM32H723ZG"},
+            "peripherals": {
+                "gpio": {
+                    "btn_a": {"pin": "PA5", "mode": "exti_rising", "irq_priority": 3},
+                    "btn_b": {"pin": "PB8", "mode": "exti_falling", "irq_priority": 3},
+                }
+            },
+        }
+    )
+    ctx_shared = _build_template_context(
+        config=cfg_shared,
+        chip=chip,
+        clock=solve_clock(chip, cfg_shared.clock),
+        packs=packs,
+        cmsis_macro="STM32H723xx",
+        startup_asm=tmp_path / "missing.s",
+        system_c=tmp_path / "system.c",
+        hal_sources=[],
+    )
+    env = _jinja_env()
+    periph_c = env.get_template("board_periph.c.j2").render(**ctx_shared)
+    it_c = env.get_template("stm32_it.c.j2").render(**ctx_shared)
+    assert periph_c.count("HAL_NVIC_SetPriority(EXTI9_5_IRQn, 3, 0);") == 1
+    assert "void EXTI9_5_IRQHandler(void)" in it_c
+    assert "HAL_GPIO_EXTI_IRQHandler(GPIO_PIN_5);" in it_c
+    assert "HAL_GPIO_EXTI_IRQHandler(GPIO_PIN_8);" in it_c
+
+    # Conflicting priority on shared EXTI9_5 raises ValueError
+    cfg_prio_conflict = Stm32Config.model_validate(
+        {
+            "project": {"name": "exti_bad", "mcu": "STM32H723ZG"},
+            "peripherals": {
+                "gpio": {
+                    "btn_a": {"pin": "PA5", "mode": "exti_rising", "irq_priority": 3},
+                    "btn_b": {"pin": "PB8", "mode": "exti_falling", "irq_priority": 6},
+                }
+            },
+        }
+    )
+    with pytest.raises(ValueError, match="NVIC priority conflict on EXTI9_5_IRQn"):
+        _build_template_context(
+            config=cfg_prio_conflict,
+            chip=chip,
+            clock=solve_clock(chip, cfg_prio_conflict.clock),
+            packs=packs,
+            cmsis_macro="STM32H723xx",
+            startup_asm=tmp_path / "missing.s",
+            system_c=tmp_path / "system.c",
+            hal_sources=[],
+        )
+
+    # Cross-port same-line EXTI conflict (PA5 + PB5) raises ValueError
+    cfg_line_conflict = Stm32Config.model_validate(
+        {
+            "project": {"name": "exti_line", "mcu": "STM32H723ZG"},
+            "peripherals": {
+                "gpio": {
+                    "btn_a": {"pin": "PA5", "mode": "exti_rising"},
+                    "btn_b": {"pin": "PB5", "mode": "exti_falling"},
+                }
+            },
+        }
+    )
+    with pytest.raises(ValueError, match="EXTI line conflict on EXTI5"):
+        _build_template_context(
+            config=cfg_line_conflict,
+            chip=chip,
+            clock=solve_clock(chip, cfg_line_conflict.clock),
+            packs=packs,
+            cmsis_macro="STM32H723xx",
+            startup_asm=tmp_path / "missing.s",
+            system_c=tmp_path / "system.c",
+            hal_sources=[],
+        )

@@ -605,16 +605,30 @@ def _build_template_context(
     series = chip.series
     startup_irqs = parse_startup_irq_handlers(startup_asm) if startup_asm.is_file() else {}
     warnings: list[str] = []
-    irq_handlers: list[dict[str, str]] = []
-    seen_irq_handlers: set[str] = set()
+    irq_handlers: list[dict[str, Any]] = []
+    irq_handlers_map: dict[str, dict[str, Any]] = {}
+    nvic_priorities: dict[str, tuple[int, str]] = {}
 
     def _add_irq(irq_name: str, body: str) -> str:
         exact_base = resolve_irq_base(irq_name, startup_irqs)
         handler_name = f"{exact_base}_IRQHandler"
-        if handler_name not in seen_irq_handlers:
-            seen_irq_handlers.add(handler_name)
-            irq_handlers.append({"handler_name": handler_name, "body": body})
+        if handler_name not in irq_handlers_map:
+            entry: dict[str, Any] = {"handler_name": handler_name, "bodies": [body]}
+            irq_handlers_map[handler_name] = entry
+            irq_handlers.append(entry)
+        elif body not in irq_handlers_map[handler_name]["bodies"]:
+            irq_handlers_map[handler_name]["bodies"].append(body)
         return exact_base
+
+    def _register_nvic_priority(irq_base: str, priority: int, owner: str) -> None:
+        key = irq_base.upper()
+        if key in nvic_priorities and nvic_priorities[key][0] != priority:
+            prev_prio, prev_owner = nvic_priorities[key]
+            raise ValueError(
+                f"NVIC priority conflict on {irq_base}_IRQn: '{prev_owner}' sets irq_priority={prev_prio} "
+                f"while '{owner}' sets irq_priority={priority}. Shared IRQ vectors must use the same irq_priority."
+            )
+        nvic_priorities[key] = (priority, owner)
 
     # Linker regions & custom sections
     primary_flash, extra_flashes, primary_ram, extra_rams, custom_sections = _resolve_linker_layout(chip, config)
@@ -633,6 +647,9 @@ def _build_template_context(
         tb_periph = chip.get_peripheral(tb_upper)
         tb_irq_raw = tb_periph.interrupts.get("UP") or tb_periph.interrupts.get("GLOBAL") or tb_periph.name
         timebase_irq = resolve_irq_base(tb_irq_raw, startup_irqs)
+        _register_nvic_priority(
+            timebase_irq, config.hal.timebase_irq_priority, f"hal.timebase.{tb_periph.name}"
+        )
         timebase_instance = tb_periph.name
         timebase_handle = f"h{tb_periph.name.lower()}"
         timebase_rcc_enable = _rcc_enable_macro(tb_periph, series)
@@ -646,12 +663,20 @@ def _build_template_context(
     for d_ctx in dma_ctx_list:
         dma_by_owner.setdefault(d_ctx["owner_periph"], []).append(d_ctx)
         if d_ctx["irq"]:
+            _register_nvic_priority(
+                d_ctx["irq_base"],
+                d_ctx["irq_priority"],
+                f"dma.{d_ctx['owner_periph']}.{d_ctx['signal']}",
+            )
             _add_irq(d_ctx["irq_base"], f"HAL_DMA_IRQHandler(&{d_ctx['handle_name']})")
     dma_controllers = sorted({d["controller"] for d in dma_ctx_list})
 
     # GPIO
     gpio_ports: set[str] = set()
     gpios: list[dict[str, Any]] = []
+    exti_line_owners: dict[int, str] = {}
+    exti_irqs: list[dict[str, Any]] = []
+    seen_exti_irqs: set[str] = set()
     mode_map = {
         "output_pp": "GPIO_MODE_OUTPUT_PP",
         "output_od": "GPIO_MODE_OUTPUT_OD",
@@ -673,11 +698,24 @@ def _build_template_context(
         gpio_ports.add(port)
         macro_prefix = re.sub(r"[^A-Za-z0-9_]", "_", (g.label or name).upper())
         is_output = g.mode in ("output_pp", "output_od")
-        exti_irq = _find_exti_irq(chip, pin_num) if g.mode.startswith("exti_") else None
-        if exti_irq:
-            irq_base = resolve_irq_base(exti_irq.removesuffix("_IRQn"), startup_irqs)
-            exti_irq = f"{irq_base}_IRQn"
-            _add_irq(irq_base, f"HAL_GPIO_EXTI_IRQHandler({pin_macro})")
+        exti_irq = None
+        if g.mode.startswith("exti_"):
+            owner_label = f"gpio.{name} ({g.pin})"
+            if pin_num in exti_line_owners:
+                raise ValueError(
+                    f"EXTI line conflict on EXTI{pin_num}: both '{exti_line_owners[pin_num]}' "
+                    f"and '{owner_label}' use pin number {pin_num}"
+                )
+            exti_line_owners[pin_num] = owner_label
+            exti_irq = _find_exti_irq(chip, pin_num)
+            if exti_irq:
+                irq_base = resolve_irq_base(exti_irq.removesuffix("_IRQn"), startup_irqs)
+                exti_irq = f"{irq_base}_IRQn"
+                _register_nvic_priority(irq_base, g.irq_priority, owner_label)
+                _add_irq(irq_base, f"HAL_GPIO_EXTI_IRQHandler({pin_macro})")
+                if irq_base.upper() not in seen_exti_irqs:
+                    seen_exti_irqs.add(irq_base.upper())
+                    exti_irqs.append({"irq": exti_irq, "irq_priority": g.irq_priority})
         gpios.append(
             {
                 "name": name,
@@ -690,6 +728,7 @@ def _build_template_context(
                 "pull_macro": pull_map[g.pull],
                 "speed_macro": speed_map[g.speed],
                 "exti_irq": exti_irq,
+                "irq_priority": g.irq_priority,
             }
         )
 
@@ -722,6 +761,7 @@ def _build_template_context(
                 ports.append(de_port)
         irq_name = resolve_irq_base(periph.interrupts.get("GLOBAL", periph.name), startup_irqs)
         if u.irq:
+            _register_nvic_priority(irq_name, u.irq_priority, f"uart.{periph.name}")
             _add_irq(irq_name, f"HAL_UART_IRQHandler(&{handle})")
         uarts.append(
             {
@@ -776,6 +816,7 @@ def _build_template_context(
             )
         irq_name = resolve_irq_base(periph.interrupts.get("GLOBAL", periph.name), startup_irqs)
         if s.irq:
+            _register_nvic_priority(irq_name, s.irq_priority, f"spi.{periph.name}")
             _add_irq(irq_name, f"HAL_SPI_IRQHandler(&{handle})")
         spis.append(
             {
@@ -791,6 +832,7 @@ def _build_template_context(
                 "pins": pins_ctx,
                 "irq": s.irq,
                 "irq_name": irq_name,
+                "irq_priority": s.irq_priority,
                 "dmas": dma_by_owner.get(periph.name, []),
             }
         )
@@ -810,6 +852,8 @@ def _build_template_context(
         ev_irq = resolve_irq_base(periph.interrupts.get("EV", f"{periph.name}_EV"), startup_irqs)
         er_irq = resolve_irq_base(periph.interrupts.get("ER", f"{periph.name}_ER"), startup_irqs)
         if ic.irq:
+            _register_nvic_priority(ev_irq, ic.irq_priority, f"i2c.{periph.name}.EV")
+            _register_nvic_priority(er_irq, ic.irq_priority, f"i2c.{periph.name}.ER")
             _add_irq(ev_irq, f"HAL_I2C_EV_IRQHandler(&{handle})")
             _add_irq(er_irq, f"HAL_I2C_ER_IRQHandler(&{handle})")
         i2cs.append(
@@ -829,6 +873,7 @@ def _build_template_context(
                 "irq": ic.irq,
                 "ev_irq_name": ev_irq,
                 "er_irq_name": er_irq,
+                "irq_priority": ic.irq_priority,
                 "dmas": dma_by_owner.get(periph.name, []),
             }
         )
@@ -862,6 +907,7 @@ def _build_template_context(
         irq_raw = periph.interrupts.get("UP") or periph.interrupts.get("GLOBAL") or periph.name
         irq_name = resolve_irq_base(irq_raw, startup_irqs)
         if t.irq:
+            _register_nvic_priority(irq_name, t.irq_priority, f"tim.{periph.name}")
             _add_irq(irq_name, f"HAL_TIM_IRQHandler(&{handle})")
         tims.append(
             {
@@ -874,6 +920,7 @@ def _build_template_context(
                 "rcc_enable": _rcc_enable_macro(periph, series),
                 "irq": t.irq,
                 "irq_name": irq_name,
+                "irq_priority": t.irq_priority,
             }
         )
 
@@ -907,8 +954,10 @@ def _build_template_context(
         rx0_irq = resolve_irq_base(periph.interrupts.get("RX0", f"{periph.name}_RX0"), startup_irqs)
         if c.irq:
             if is_fdcan:
+                _register_nvic_priority(it0_irq, c.irq_priority, f"can.{periph.name}")
                 _add_irq(it0_irq, f"HAL_FDCAN_IRQHandler(&{handle})")
             else:
+                _register_nvic_priority(rx0_irq, c.irq_priority, f"can.{periph.name}")
                 _add_irq(rx0_irq, f"HAL_CAN_IRQHandler(&{handle})")
 
         cans.append(
@@ -932,6 +981,7 @@ def _build_template_context(
                 "irq": c.irq,
                 "it0_irq_name": it0_irq,
                 "rx0_irq_name": rx0_irq,
+                "irq_priority": c.irq_priority,
             }
         )
         if is_fdcan:
@@ -990,6 +1040,7 @@ def _build_template_context(
         "stack_size_hex": f"0x{config.build.stack_size:X}",
         "gpio_ports_to_enable": sorted(gpio_ports),
         "gpios": gpios,
+        "exti_irqs": exti_irqs,
         "dma_channels": dma_ctx_list,
         "dma_controllers": dma_controllers,
         "uarts": uarts,

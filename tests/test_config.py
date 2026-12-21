@@ -75,3 +75,64 @@ unknown_key = 123
     )
     with pytest.raises(ValidationError):
         load_config(toml_file)
+
+
+def test_peripheral_irq_priority_defaults_and_bounds() -> None:
+    from stm32cube_cli.config import Stm32Config
+
+    cfg = Stm32Config.model_validate(
+        {
+            "project": {"name": "prio_demo", "mcu": "STM32H723ZG"},
+            "peripherals": {
+                "gpio": {"btn": {"pin": "PC13", "mode": "exti_falling"}},
+                "spi": {"SPI1": {"sck": "PA5"}},
+                "i2c": {"I2C1": {"scl": "PB6", "sda": "PB7"}},
+                "tim": {"TIM2": {"period": 999}},
+                "can": {"FDCAN1": {"tx": "PD1", "rx": "PD0"}},
+            },
+        }
+    )
+    assert cfg.peripherals.gpio["btn"].irq_priority == 5
+    assert cfg.peripherals.spi["SPI1"].irq_priority == 5
+    assert cfg.peripherals.i2c["I2C1"].irq_priority == 5
+    assert cfg.peripherals.tim["TIM2"].irq_priority == 5
+    assert cfg.peripherals.can["FDCAN1"].irq_priority == 5
+
+    cfg_custom = Stm32Config.model_validate(
+        {
+            "project": {"name": "prio_custom", "mcu": "STM32H723ZG"},
+            "peripherals": {
+                "gpio": {"btn": {"pin": "PC13", "mode": "exti_falling", "irq_priority": 0}},
+                "spi": {"SPI1": {"sck": "PA5", "irq_priority": 2}},
+                "i2c": {"I2C1": {"scl": "PB6", "sda": "PB7", "irq_priority": 7}},
+                "tim": {"TIM2": {"period": 999, "irq_priority": 11}},
+                "can": {"FDCAN1": {"tx": "PD1", "rx": "PD0", "irq_priority": 15}},
+            },
+        }
+    )
+    assert cfg_custom.peripherals.gpio["btn"].irq_priority == 0
+    assert cfg_custom.peripherals.spi["SPI1"].irq_priority == 2
+    assert cfg_custom.peripherals.i2c["I2C1"].irq_priority == 7
+    assert cfg_custom.peripherals.tim["TIM2"].irq_priority == 11
+    assert cfg_custom.peripherals.can["FDCAN1"].irq_priority == 15
+
+    cases = [
+        ("gpio", {"btn": {"pin": "PC13", "mode": "exti_falling", "irq_priority": -1}}),
+        ("gpio", {"btn": {"pin": "PC13", "mode": "exti_falling", "irq_priority": 16}}),
+        ("spi", {"SPI1": {"sck": "PA5", "irq_priority": -1}}),
+        ("spi", {"SPI1": {"sck": "PA5", "irq_priority": 16}}),
+        ("i2c", {"I2C1": {"scl": "PB6", "sda": "PB7", "irq_priority": -1}}),
+        ("i2c", {"I2C1": {"scl": "PB6", "sda": "PB7", "irq_priority": 16}}),
+        ("tim", {"TIM2": {"period": 999, "irq_priority": -1}}),
+        ("tim", {"TIM2": {"period": 999, "irq_priority": 16}}),
+        ("can", {"FDCAN1": {"tx": "PD1", "rx": "PD0", "irq_priority": -1}}),
+        ("can", {"FDCAN1": {"tx": "PD1", "rx": "PD0", "irq_priority": 16}}),
+    ]
+    for section, payload in cases:
+        with pytest.raises(ValidationError):
+            Stm32Config.model_validate(
+                {
+                    "project": {"name": "bad_prio", "mcu": "STM32H723ZG"},
+                    "peripherals": {section: payload},
+                }
+            )

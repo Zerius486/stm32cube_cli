@@ -119,6 +119,7 @@ pull = "none"           # none | up | down
 speed = "low"           # low | medium | high | very_high
 initial = "low"         # low | high（输出模式在 HAL_GPIO_Init 前先写电平）
 label = "LED_STATUS"    # 可选；生成 LED_STATUS_Pin 与 LED_STATUS_GPIO_Port 宏
+irq_priority = 5        # 可选（0..15）；仅 exti_* 模式生效，共享 EXTI 向量须一致
 ```
 
 ### 5.2 UART / USART (`[peripherals.uart.<INSTANCE>]`)
@@ -163,6 +164,7 @@ cpol = "high"           # low | high
 cpha = "2edge"          # 1edge | 2edge
 data_size = 8           # 8 | 16
 irq = false
+irq_priority = 5        # 0..15
 
 [peripherals.spi.SPI2.dma.rx]
 stream = "DMA2_Stream3"
@@ -178,6 +180,7 @@ sda = "PB7"
 speed_hz = 400000
 # timing = 0x00B03FDB   # H7/G4 (I2C v2) 可显式指定 Timing 寄存器值
 irq = false
+irq_priority = 5        # 0..15（同时作用于 EV 与 ER 中断）
 # 支持 .dma.rx / .dma.tx
 ```
 
@@ -189,6 +192,7 @@ prescaler = 239
 period = 9999
 channels = { 4 = "PB1" } # 无 channels 时生成 HAL_TIM_Base_Init，有 channels 时生成 PWM
 irq = false
+irq_priority = 5        # 0..15（同时作用于 Base 与 PWM 模式）
 ```
 
 ### 5.6 CAN / FDCAN (`[peripherals.can.<INSTANCE>]`)
@@ -203,6 +207,7 @@ baud = 1000000
 # seg2 = 4
 # sjw = 1
 irq = true
+irq_priority = 5        # 0..15（作用于 FDCAN IT0 或 bxCAN RX0）
 ```
 
 > **位时序一致性校验**：显式指定 `prescaler` / `seg1` / `seg2` 任意一项时，生成器会按实际 CAN 内核时钟（H7 FDCAN 为 `PLL1Q`，其余为 `PCLK1`）反算波特率并校验寄存器范围与 `sjw <= seg2` / `sjw <= seg1`；偏差超过 `±1%` 直接报错阻断生成。纯自动求解时若受限于时钟无法达到 `±1%`，则在输出中打印警告。

@@ -26,7 +26,12 @@ from stm32cube_cli.config import (
     TimConfig,
     UartConfig,
 )
-from stm32cube_cli.generator import CAN_BAUD_TOLERANCE, _can_clock_hz, init_project
+from stm32cube_cli.generator import (
+    CAN_BAUD_TOLERANCE,
+    _can_clock_hz,
+    _find_exti_irq,
+    init_project,
+)
 
 _PIN_PREFIX_RE = re.compile(r"^(P[A-K](?:1[0-5]|[0-9]))(?:$|[-_(])")
 _ARITH_RE = re.compile(r"^\s*(0x[0-9a-fA-F]+|\d+)\s*([+-])\s*(0x[0-9a-fA-F]+|\d+)\s*$")
@@ -210,6 +215,8 @@ def render_stm32_toml(cfg: Stm32Config) -> str:
             lines.append(f"initial = {_toml_str(g.initial)}")
         if g.label:
             lines.append(f"label = {_toml_str(g.label)}")
+        if g.irq_priority != 5:
+            lines.append(f"irq_priority = {g.irq_priority}")
         lines.append("")
 
     for inst, u in cfg.peripherals.uart.items():
@@ -253,6 +260,8 @@ def render_stm32_toml(cfg: Stm32Config) -> str:
         lines.append(f"cpha = {_toml_str(s.cpha)}")
         lines.append(f"data_size = {s.data_size}")
         lines.append(f"irq = {'true' if s.irq else 'false'}")
+        if s.irq_priority != 5:
+            lines.append(f"irq_priority = {s.irq_priority}")
         if s.dma and s.dma.rx:
             _emit_dma_block(f"peripherals.spi.{inst}.dma.rx", s.dma.rx)
         if s.dma and s.dma.tx:
@@ -267,6 +276,8 @@ def render_stm32_toml(cfg: Stm32Config) -> str:
         if ic.timing is not None:
             lines.append(f"timing = 0x{ic.timing:08X}")
         lines.append(f"irq = {'true' if ic.irq else 'false'}")
+        if ic.irq_priority != 5:
+            lines.append(f"irq_priority = {ic.irq_priority}")
         if ic.dma and ic.dma.rx:
             _emit_dma_block(f"peripherals.i2c.{inst}.dma.rx", ic.dma.rx)
         if ic.dma and ic.dma.tx:
@@ -281,6 +292,8 @@ def render_stm32_toml(cfg: Stm32Config) -> str:
             ch_str = ", ".join(f'{ch} = {_toml_str(pin)}' for ch, pin in sorted(t.channels.items()))
             lines.append(f"channels = {{ {ch_str} }}")
         lines.append(f"irq = {'true' if t.irq else 'false'}")
+        if t.irq_priority != 5:
+            lines.append(f"irq_priority = {t.irq_priority}")
         lines.append("")
 
     for inst, c in cfg.peripherals.can.items():
@@ -296,6 +309,8 @@ def render_stm32_toml(cfg: Stm32Config) -> str:
             lines.append(f"seg2 = {c.seg2}")
         lines.append(f"sjw = {c.sjw}")
         lines.append(f"irq = {'true' if c.irq else 'false'}")
+        if c.irq_priority != 5:
+            lines.append(f"irq_priority = {c.irq_priority}")
         lines.append("")
 
     for inst, a in cfg.peripherals.adc.items():
@@ -482,6 +497,12 @@ def import_ioc(ioc_path: Path, chip_override: ChipInfo | None = None) -> IocImpo
                 speed = "low"
             initial = "high" if attrs.get("PinState") == "GPIO_PIN_SET" else "low"
 
+            exti_prio = 5
+            if mode.startswith("exti_"):
+                exti_irq = _find_exti_irq(chip, int(pin_name[2:]))
+                if exti_irq and f"NVIC.{exti_irq}" in props:
+                    _, exti_prio = _parse_nvic_entry(props[f"NVIC.{exti_irq}"])
+
             gpios[name] = GpioPinConfig(
                 pin=pin_name,
                 mode=mode,  # type: ignore[arg-type]
@@ -489,6 +510,7 @@ def import_ioc(ioc_path: Path, chip_override: ChipInfo | None = None) -> IocImpo
                 speed=speed,  # type: ignore[arg-type]
                 initial=initial,  # type: ignore[arg-type]
                 label=label,
+                irq_priority=exti_prio,
             )
             continue
 
@@ -555,7 +577,7 @@ def import_ioc(ioc_path: Path, chip_override: ChipInfo | None = None) -> IocImpo
         cpha = "2edge" if "2EDGE" in props.get(f"{inst}.CLKPhase", "") else "1edge"
         dsize = 16 if "16BIT" in props.get(f"{inst}.DataSize", "") else 8
         smode = "slave" if "SLAVE" in props.get(f"{inst}.Mode", "") else "master"
-        irq_en, _ = _parse_nvic_entry(props.get(f"NVIC.{inst}_IRQn"))
+        irq_en, irq_prio = _parse_nvic_entry(props.get(f"NVIC.{inst}_IRQn"))
         dma_rx = dma_map.get((inst, "RX"))
         dma_tx = dma_map.get((inst, "TX"))
         dma_cfg = PeripheralDmaConfig(rx=dma_rx, tx=dma_tx) if (dma_rx or dma_tx) else None
@@ -570,6 +592,7 @@ def import_ioc(ioc_path: Path, chip_override: ChipInfo | None = None) -> IocImpo
             cpha=cpha,  # type: ignore[arg-type]
             data_size=dsize,  # type: ignore[arg-type]
             irq=irq_en,
+            irq_priority=irq_prio,
             dma=dma_cfg,
         )
 
@@ -584,8 +607,16 @@ def import_ioc(ioc_path: Path, chip_override: ChipInfo | None = None) -> IocImpo
         speed_hz = _eval_int(props.get(f"{inst}.ClockSpeed"), 100_000)
         timing_raw = props.get(f"{inst}.Timing")
         timing = _eval_int(timing_raw, 0) if timing_raw else None
-        irq_ev, _ = _parse_nvic_entry(props.get(f"NVIC.{inst}_EV_IRQn"))
-        irq_er, _ = _parse_nvic_entry(props.get(f"NVIC.{inst}_ER_IRQn"))
+        irq_ev, ev_prio = _parse_nvic_entry(props.get(f"NVIC.{inst}_EV_IRQn"))
+        irq_er, er_prio = _parse_nvic_entry(props.get(f"NVIC.{inst}_ER_IRQn"))
+        if irq_ev and irq_er:
+            irq_prio = min(ev_prio, er_prio)
+        elif irq_ev:
+            irq_prio = ev_prio
+        elif irq_er:
+            irq_prio = er_prio
+        else:
+            irq_prio = 5
         dma_rx = dma_map.get((inst, "RX"))
         dma_tx = dma_map.get((inst, "TX"))
         dma_cfg = PeripheralDmaConfig(rx=dma_rx, tx=dma_tx) if (dma_rx or dma_tx) else None
@@ -596,6 +627,7 @@ def import_ioc(ioc_path: Path, chip_override: ChipInfo | None = None) -> IocImpo
             speed_hz=speed_hz,
             timing=timing,
             irq=irq_ev or irq_er,
+            irq_priority=irq_prio,
             dma=dma_cfg,
         )
 
@@ -613,8 +645,14 @@ def import_ioc(ioc_path: Path, chip_override: ChipInfo | None = None) -> IocImpo
         period = max(1, _eval_int(props.get(f"{inst}.Period"), 999))
         pinfo = chip.peripherals.get(inst)
         irq_base = (pinfo.interrupts.get("UP") or pinfo.interrupts.get("GLOBAL") or inst) if pinfo else inst
-        irq_en, _ = _parse_nvic_entry(props.get(f"NVIC.{irq_base}_IRQn"))
-        tims[inst] = TimConfig(prescaler=prescaler, period=period, channels=channels, irq=irq_en)
+        irq_en, irq_prio = _parse_nvic_entry(props.get(f"NVIC.{irq_base}_IRQn"))
+        tims[inst] = TimConfig(
+            prescaler=prescaler,
+            period=period,
+            channels=channels,
+            irq=irq_en,
+            irq_priority=irq_prio,
+        )
 
     # CAN / FDCAN
     cans: dict[str, CanConfig] = {}
@@ -631,7 +669,7 @@ def import_ioc(ioc_path: Path, chip_override: ChipInfo | None = None) -> IocImpo
         seg2 = _eval_int(props.get(f"{inst}.NominalTimeSeg2"), 0) or None if is_fdcan else None
         sjw = _eval_int(props.get(f"{inst}.NominalSyncJumpWidth"), 1) if is_fdcan else 1
         irq_key = f"NVIC.{inst}_IT0_IRQn" if is_fdcan else f"NVIC.{inst}_RX0_IRQn"
-        irq_en, _ = _parse_nvic_entry(props.get(irq_key))
+        irq_en, irq_prio = _parse_nvic_entry(props.get(irq_key))
         cans[inst] = CanConfig(
             tx=tx_pin,
             rx=rx_pin,
@@ -641,6 +679,7 @@ def import_ioc(ioc_path: Path, chip_override: ChipInfo | None = None) -> IocImpo
             seg2=seg2,
             sjw=sjw,
             irq=irq_en,
+            irq_priority=irq_prio,
         )
 
     # Warn if imported manual CAN timing deviates from solved default clock

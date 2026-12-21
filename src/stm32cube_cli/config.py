@@ -63,6 +63,7 @@ class GpioPinConfig(_StrictModel):
     speed: Literal["low", "medium", "high", "very_high"] = "low"
     initial: Literal["low", "high"] = "low"
     label: str | None = None
+    irq_priority: int = Field(default=5, ge=0, le=15)
 
     @field_validator("pin")
     @classmethod
@@ -137,6 +138,7 @@ class SpiConfig(_StrictModel):
     cpha: Literal["1edge", "2edge"] = "1edge"
     data_size: Literal[8, 16] = 8
     irq: bool = False
+    irq_priority: int = Field(default=5, ge=0, le=15)
     dma: PeripheralDmaConfig | None = None
 
     @field_validator("sck")
@@ -165,6 +167,7 @@ class I2cConfig(_StrictModel):
     speed_hz: int = Field(default=100_000, gt=0)
     timing: int | None = Field(default=None, ge=0)
     irq: bool = False
+    irq_priority: int = Field(default=5, ge=0, le=15)
     dma: PeripheralDmaConfig | None = None
 
     @field_validator("scl", "sda")
@@ -180,6 +183,7 @@ class TimConfig(_StrictModel):
     period: int = Field(default=999, ge=1)
     channels: dict[int, str] = Field(default_factory=dict)
     irq: bool = False
+    irq_priority: int = Field(default=5, ge=0, le=15)
 
     @field_validator("channels", mode="before")
     @classmethod
@@ -206,6 +210,7 @@ class CanConfig(_StrictModel):
     seg2: int | None = Field(default=None, ge=1)
     sjw: int = Field(default=1, ge=1)
     irq: bool = False
+    irq_priority: int = Field(default=5, ge=0, le=15)
 
     @field_validator("tx", "rx")
     @classmethod

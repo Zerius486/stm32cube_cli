@@ -67,6 +67,8 @@ void {{ timebase_irq }}_IRQHandler(void)
 
 void {{ irq.handler_name }}(void)
 {
-    {{ irq.body }};
+{% for body in irq.bodies %}
+    {{ body }};
+{% endfor %}
 }
 {% endfor %}

@@ -1,6 +1,7 @@
 """Tests for CubeMX .ioc parser and importer."""
 
 import os
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -13,6 +14,7 @@ from stm32cube_cli.chip_db import (
     PeripheralInfo,
     PinMuxOption,
 )
+from stm32cube_cli.config import Stm32Config
 from stm32cube_cli.ioc_importer import import_ioc, parse_ioc_file
 
 
@@ -85,8 +87,37 @@ def _synthetic_chip() -> ChipInfo:
                 interrupts={"IT0": "FDCAN1_IT0"},
                 rcc={"enable": {"field": "FDCANEN"}},
             ),
+            "SPI2": PeripheralInfo(
+                name="SPI2",
+                address=0x40003800,
+                kind="spi",
+                version="v3",
+                block="SPI",
+                pins=[PinMuxOption("PB13", "SCK", 5)],
+                interrupts={"GLOBAL": "SPI2"},
+                rcc={"enable": {"field": "SPI2EN"}},
+            ),
+            "I2C1": PeripheralInfo(
+                name="I2C1",
+                address=0x40005400,
+                kind="i2c",
+                version="v2",
+                block="I2C",
+                pins=[PinMuxOption("PB6", "SCL", 4), PinMuxOption("PB7", "SDA", 4)],
+                interrupts={"EV": "I2C1_EV", "ER": "I2C1_ER"},
+                rcc={"enable": {"field": "I2C1EN"}},
+            ),
         },
-        interrupts={"UART5": 53, "TIM3": 29, "TIM6_DAC": 54, "FDCAN1_IT0": 19},
+        interrupts={
+            "UART5": 53,
+            "TIM3": 29,
+            "TIM6_DAC": 54,
+            "FDCAN1_IT0": 19,
+            "SPI2": 36,
+            "I2C1_EV": 31,
+            "I2C1_ER": 32,
+            "EXTI15_10": 40,
+        },
     )
 
 
@@ -104,7 +135,9 @@ Mcu.IP5=RCC
 Mcu.IP6=TIM3
 Mcu.IP7=UART5
 Mcu.IP8=USART3
-Mcu.IPNb=9
+Mcu.IP9=SPI2
+Mcu.IP10=I2C1
+Mcu.IPNb=11
 ProjectManager.ProjectName=robot_ctrl
 ProjectManager.HeapSize=0x2000
 ProjectManager.StackSize=0x4000
@@ -115,8 +148,16 @@ NVIC.TimeBase=TIM6_DAC_IRQn
 NVIC.TimeBaseIP=TIM6
 NVIC.TIM6_DAC_IRQn=true\:15\:0\:false\:false
 NVIC.UART5_IRQn=true\:5\:0\:true\:false
-NVIC.FDCAN1_IT0_IRQn=true\:5\:0\:false\:false
+NVIC.TIM3_IRQn=true\:4\:0\:false\:false
+NVIC.FDCAN1_IT0_IRQn=true\:6\:0\:false\:false
+NVIC.SPI2_IRQn=true\:2\:0\:false\:false
+NVIC.I2C1_EV_IRQn=true\:7\:0\:false\:false
+NVIC.I2C1_ER_IRQn=true\:3\:0\:false\:false
+NVIC.EXTI15_10_IRQn=true\:1\:0\:false\:false
 NVIC.DMA1_Stream4_IRQn=true\:5\:0\:false\:false
+PC13.Signal=GPIO_EXTI13
+PC13.GPIO_Label=BTN_USER
+PC13.GPIO_ModeDefaultEXTI=GPIO_MODE_IT_FALLING
 PC14-OSC32_IN.Signal=GPIO_Output
 PC14-OSC32_IN.GPIO_Label=LED_STAT
 PC14-OSC32_IN.PinState=GPIO_PIN_SET
@@ -124,6 +165,9 @@ PD2.Signal=UART5_RX
 PD8.Signal=USART3_TX
 PD9.Signal=USART3_RX
 PB14.Signal=USART3_DE
+PB13.Signal=SPI2_SCK
+PB6.Signal=I2C1_SCL
+PB7.Signal=I2C1_SDA
 USART3.BaudRate=1000000
 NVIC.USART3_IRQn=true\:5\:0\:true\:false
 PB1.Signal=S_TIM3_CH4
@@ -174,6 +218,19 @@ Dma.UART5_RX.0.FIFOMode=DMA_FIFOMODE_DISABLE
     assert cfg.peripherals.tim["TIM3"].period == 9999
     assert cfg.peripherals.tim["TIM3"].channels[4] == "PB1"
     assert cfg.peripherals.can["FDCAN1"].prescaler == 3
+    assert cfg.peripherals.gpio["btn_user"].irq_priority == 1
+    assert cfg.peripherals.spi["SPI2"].irq_priority == 2
+    assert cfg.peripherals.i2c["I2C1"].irq_priority == 3
+    assert cfg.peripherals.tim["TIM3"].irq_priority == 4
+    assert cfg.peripherals.can["FDCAN1"].irq_priority == 6
+
+    reparsed = Stm32Config.model_validate(tomllib.loads(res.toml_text))
+    assert reparsed.peripherals.gpio["btn_user"].irq_priority == 1
+    assert reparsed.peripherals.spi["SPI2"].irq_priority == 2
+    assert reparsed.peripherals.i2c["I2C1"].irq_priority == 3
+    assert reparsed.peripherals.tim["TIM3"].irq_priority == 4
+    assert reparsed.peripherals.can["FDCAN1"].irq_priority == 6
+
     assert any("FreeRTOS" in w for w in res.warnings)
     assert any("CORTEX_M7" in w for w in res.warnings)
     assert any("FDCAN1 manual timing" in w and "-33.33%" in w for w in res.warnings)

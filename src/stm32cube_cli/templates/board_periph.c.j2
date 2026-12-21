@@ -51,10 +51,10 @@ static void board_gpio_init(void)
     GPIO_InitStruct.Speed = {{ g.speed_macro }};
 {% endif %}
     HAL_GPIO_Init({{ g.port }}, &GPIO_InitStruct);
-{% if g.exti_irq %}
-    HAL_NVIC_SetPriority({{ g.exti_irq }}, 5, 0);
-    HAL_NVIC_EnableIRQ({{ g.exti_irq }});
-{% endif %}
+{% endfor %}
+{% for e in exti_irqs %}
+    HAL_NVIC_SetPriority({{ e.irq }}, {{ e.irq_priority }}, 0);
+    HAL_NVIC_EnableIRQ({{ e.irq }});
 {% endfor %}
 }
 
@@ -246,7 +246,7 @@ void HAL_SPI_MspInit(SPI_HandleTypeDef *hspi)
 {{ emit_dma_init(d, "hspi") }}
 {% endfor %}
 {% if s.irq %}
-        HAL_NVIC_SetPriority({{ s.irq_name }}_IRQn, 5, 0);
+        HAL_NVIC_SetPriority({{ s.irq_name }}_IRQn, {{ s.irq_priority }}, 0);
         HAL_NVIC_EnableIRQ({{ s.irq_name }}_IRQn);
 {% endif %}
     }
@@ -314,9 +314,9 @@ void HAL_I2C_MspInit(I2C_HandleTypeDef *hi2c)
 {{ emit_dma_init(d, "hi2c") }}
 {% endfor %}
 {% if i.irq %}
-        HAL_NVIC_SetPriority({{ i.ev_irq_name }}_IRQn, 5, 0);
+        HAL_NVIC_SetPriority({{ i.ev_irq_name }}_IRQn, {{ i.irq_priority }}, 0);
         HAL_NVIC_EnableIRQ({{ i.ev_irq_name }}_IRQn);
-        HAL_NVIC_SetPriority({{ i.er_irq_name }}_IRQn, 5, 0);
+        HAL_NVIC_SetPriority({{ i.er_irq_name }}_IRQn, {{ i.irq_priority }}, 0);
         HAL_NVIC_EnableIRQ({{ i.er_irq_name }}_IRQn);
 {% endif %}
     }
@@ -381,7 +381,7 @@ void HAL_TIM_Base_MspInit(TIM_HandleTypeDef *htim)
     {
         {{ t.rcc_enable }};
 {% if t.irq %}
-        HAL_NVIC_SetPriority({{ t.irq_name }}_IRQn, 5, 0);
+        HAL_NVIC_SetPriority({{ t.irq_name }}_IRQn, {{ t.irq_priority }}, 0);
         HAL_NVIC_EnableIRQ({{ t.irq_name }}_IRQn);
 {% endif %}
     }
@@ -411,7 +411,7 @@ void HAL_TIM_PWM_MspInit(TIM_HandleTypeDef *htim)
         HAL_GPIO_Init({{ ch.port }}, &GPIO_InitStruct);
 {% endfor %}
 {% if t.irq %}
-        HAL_NVIC_SetPriority({{ t.irq_name }}_IRQn, 5, 0);
+        HAL_NVIC_SetPriority({{ t.irq_name }}_IRQn, {{ t.irq_priority }}, 0);
         HAL_NVIC_EnableIRQ({{ t.irq_name }}_IRQn);
 {% endif %}
     }
@@ -520,7 +520,7 @@ void HAL_FDCAN_MspInit(FDCAN_HandleTypeDef *hfdcan)
         GPIO_InitStruct.Alternate = {{ c.rx_af_macro }};
         HAL_GPIO_Init({{ c.rx_port }}, &GPIO_InitStruct);
 {% if c.irq %}
-        HAL_NVIC_SetPriority({{ c.it0_irq_name }}_IRQn, 5, 0);
+        HAL_NVIC_SetPriority({{ c.it0_irq_name }}_IRQn, {{ c.irq_priority }}, 0);
         HAL_NVIC_EnableIRQ({{ c.it0_irq_name }}_IRQn);
 {% endif %}
     }
@@ -566,7 +566,7 @@ void HAL_CAN_MspInit(CAN_HandleTypeDef *hcan)
         HAL_GPIO_Init({{ c.rx_port }}, &GPIO_InitStruct);
 {% endif %}
 {% if c.irq %}
-        HAL_NVIC_SetPriority({{ c.rx0_irq_name }}_IRQn, 5, 0);
+        HAL_NVIC_SetPriority({{ c.rx0_irq_name }}_IRQn, {{ c.irq_priority }}, 0);
         HAL_NVIC_EnableIRQ({{ c.rx0_irq_name }}_IRQn);
 {% endif %}
     }
