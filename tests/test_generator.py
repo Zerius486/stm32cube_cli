@@ -148,6 +148,15 @@ def test_render_h7_and_f1_templates(tmp_path: Path) -> None:
     assert "HAL_UART_IRQHandler(&huart1);" in it_c
     assert "HAL_FDCAN_IRQHandler(&hfdcan1);" in it_c
     assert "HAL_GPIO_EXTI_IRQHandler(GPIO_PIN_13);" in it_c
+    for handler in (
+        "NMI_Handler",
+        "HardFault_Handler",
+        "MemManage_Handler",
+        "BusFault_Handler",
+        "UsageFault_Handler",
+        "DebugMon_Handler",
+    ):
+        assert f"__attribute__((weak)) void {handler}(void)" in it_c
     assert "AXISRAM (xrw)" in ld
     assert "STM32H723xx" in cmake
 
