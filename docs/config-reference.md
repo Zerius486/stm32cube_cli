@@ -35,12 +35,12 @@ cpp = false
 [clock]
 source = "hse"          # "hse" | "hsi"
 hse_hz = 25000000
-sysclk_hz = 550000000
+sysclk_hz = 480000000
 pwr_supply = "ldo"      # "ldo" | "smps"（STM32H7 电源配置）
 ```
 
 支持自动 PLL 求解的系列与默认目标频率：
-- **STM32H7**：H72x/H73x 默认 `550 MHz`（HCLK `275 MHz`），H7Ax/H7Bx 默认 `280 MHz`，H74x/H75x 默认 `480 MHz`（HCLK `240 MHz`）。
+- **STM32H7**：默认 `480 MHz`（HCLK `240 MHz`、PCLK1/2 `120 MHz`、PLL1Q 精确 `80 MHz`，利于 FDCAN 整除分频）；H72x/H73x 仍可通过显式 `sysclk_hz = 550000000` 上调至 `550 MHz`；H7Ax/H7Bx 默认 `280 MHz`。
 - **STM32F4**：F405/F407/F417 默认 `168 MHz`，F42x/F43x/F446 默认 `180 MHz`，F401 `84 MHz`，F411 `100 MHz`。
 - **STM32G4**：默认 `170 MHz`。
 - **STM32F1**：HSE 模式默认 `72 MHz`，HSI 模式上限 `64 MHz`。

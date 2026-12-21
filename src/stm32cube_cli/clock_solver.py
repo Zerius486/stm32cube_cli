@@ -43,8 +43,6 @@ def _default_target_sysclk(chip: ChipInfo) -> int:
     name = chip.name.upper()
     s = chip.series
     if s == "h7":
-        if any(name.startswith(p) for p in ("STM32H72", "STM32H73")):
-            return 550_000_000
         if any(name.startswith(p) for p in ("STM32H7A", "STM32H7B")):
             return 280_000_000
         return 480_000_000

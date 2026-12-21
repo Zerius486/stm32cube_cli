@@ -20,14 +20,31 @@ def _dummy_chip(name: str, family: str, core: str) -> ChipInfo:
     )
 
 
-def test_solve_h723_550mhz() -> None:
+def test_solve_h723_default_480mhz() -> None:
     chip = _dummy_chip("STM32H723ZG", "STM32H7", "cm7")
     sol = solve_clock(chip, ClockConfig(source="hse", hse_hz=25_000_000))
+    assert sol.sysclk_hz == 480_000_000
+    assert sol.hclk_hz == 240_000_000
+    assert sol.pclk1_hz == 120_000_000
+    assert sol.pclk2_hz == 120_000_000
+    assert (sol.input_hz * sol.plln) / (sol.pllm * sol.pllq) == 80_000_000
+    assert sol.flash_latency == 3
+
+
+def test_solve_h723_explicit_550mhz() -> None:
+    chip = _dummy_chip("STM32H723ZG", "STM32H7", "cm7")
+    sol = solve_clock(chip, ClockConfig(source="hse", hse_hz=25_000_000, sysclk_hz=550_000_000))
     assert sol.sysclk_hz == 550_000_000
     assert sol.hclk_hz == 275_000_000
     assert sol.pclk1_hz == 137_500_000
     assert sol.pclk2_hz == 137_500_000
     assert sol.flash_latency == 3
+
+
+def test_solve_h7a3_default_280mhz() -> None:
+    chip = _dummy_chip("STM32H7A3VI", "STM32H7", "cm7")
+    sol = solve_clock(chip, ClockConfig(source="hse", hse_hz=25_000_000))
+    assert sol.sysclk_hz == 280_000_000
 
 
 def test_solve_h743_480mhz() -> None:

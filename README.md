@@ -84,7 +84,7 @@ stm32 doctor
 
 ```bash
 # 1. 创建工程（自动拉取芯片元数据验证）
-stm32 init my_robot --mcu STM32H723ZG --hse 25000000 --sysclk 550000000
+stm32 init my_robot --mcu STM32H723ZG --hse 25000000 --sysclk 480000000
 cd my_robot
 
 # 2. 编辑 stm32.toml 配置时钟、HAL 时基、链接段与外设/DMA
