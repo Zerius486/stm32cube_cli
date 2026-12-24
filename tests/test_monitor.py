@@ -96,3 +96,78 @@ def test_poll_stdin_filters_windows_extended_scan_codes(monkeypatch) -> None:
     assert mon_mod._poll_stdin_byte() is None  # consumed \xe0 + H
     assert mon_mod._poll_stdin_byte() is None  # consumed \x00 + ;
     assert mon_mod._poll_stdin_byte() == b"a"
+
+
+def test_address_decoder_and_monitor_log_file(tmp_path, monkeypatch) -> None:
+    import subprocess
+
+    elf = tmp_path / "fw.elf"
+    elf.write_bytes(b"ELF")
+    log_path = tmp_path / "logs" / "uart.log"
+
+    calls: list[list[str]] = []
+
+    def _fake_run(argv, **kw):
+        calls.append(list(argv))
+        addr = argv[-1]
+        if addr.lower() == "0x08001234":
+            return subprocess.CompletedProcess(argv, 0, stdout="HardFault_Handler at src/main.c:42\n", stderr="")
+        return subprocess.CompletedProcess(argv, 0, stdout="?? ??:0\n", stderr="")
+
+    monkeypatch.setattr(mon_mod.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(mon_mod.subprocess, "run", _fake_run)
+
+    dec = mon_mod.AddressDecoder(elf)
+    assert dec.resolve("0x08001234") == "HardFault_Handler at src/main.c:42"
+    # Second lookup hits cache
+    assert dec.resolve("0x08001234") == "HardFault_Handler at src/main.c:42"
+    assert len(calls) == 1
+    assert dec.resolve("0x08009999") is None
+
+    annotated = dec.annotate_line("PC=0x08001234 LR=0x08001234 BAD=0x08009999\r\n")
+    assert "/* 0x08001234: HardFault_Handler at src/main.c:42 */" in annotated
+    assert annotated.endswith("\r\n")
+    assert annotated.count("HardFault_Handler") == 1
+
+    # End-to-end run_monitor with log_file and decode_elf
+    chunks = [b"FAULT 0x0800", b"1234\n"]
+
+    class _FakeSerial:
+        in_waiting = 0
+
+        def __init__(self, *a, **kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self, _n: int) -> bytes:
+            return chunks.pop(0) if chunks else b""
+
+        def write(self, _d: bytes) -> None:
+            pass
+
+        def flush(self) -> None:
+            pass
+
+    poll_n = 0
+
+    def _poll():
+        nonlocal poll_n
+        poll_n += 1
+        return b"\x1d" if not chunks and poll_n > 2 else None
+
+    stdout_buf = io.StringIO()
+    monkeypatch.setattr(mon_mod, "detect_serial_port", lambda _p="auto": "/dev/ttyACM0")
+    monkeypatch.setattr(mon_mod.serial, "Serial", _FakeSerial)
+    monkeypatch.setattr(mon_mod, "_poll_stdin_byte", _poll)
+    monkeypatch.setattr(sys, "stdout", stdout_buf)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
+
+    mon_mod.run_monitor(port="/dev/ttyACM0", log_file=log_path, decode_elf=elf)
+    log_text = log_path.read_text(encoding="utf-8")
+    assert "HardFault_Handler at src/main.c:42" in log_text
+    assert "HardFault_Handler at src/main.c:42" in stdout_buf.getvalue()

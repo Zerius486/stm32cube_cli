@@ -510,6 +510,8 @@ def run(
     port: Optional[str] = typer.Option(None, "--port", help="Serial port for monitor or UART ISP."),
     baud: Optional[int] = typer.Option(None, "--baud", help="Serial baud rate."),
     timestamp: bool = typer.Option(False, "--timestamp", "-t", help="Prefix monitor lines with timestamps."),
+    log_file: Optional[Path] = typer.Option(None, "--log", help="Append monitor output to a log file."),
+    decode: bool = typer.Option(False, "--decode", help="Annotate 0x08xxxxxx Flash addresses via addr2line."),
     project_dir: Optional[Path] = typer.Option(None, "--dir", "-C", help="Project directory."),
 ) -> None:
     """Build, flash, and monitor firmware in one command (use --rtt for probe-rs RTT)."""
@@ -572,7 +574,14 @@ def run(
         mon_baud = baud or (cfg.monitor.baud if cfg else 115200)
         mon_ts = timestamp or (cfg.monitor.timestamp if cfg else False)
         try:
-            run_monitor(port=mon_port, baud=mon_baud, timestamp=mon_ts, on_status=console.print)
+            run_monitor(
+                port=mon_port,
+                baud=mon_baud,
+                timestamp=mon_ts,
+                log_file=log_file,
+                decode_elf=build_res.elf_path if decode else None,
+                on_status=console.print,
+            )
         except Exception as exc:
             _fail(str(exc))
 
@@ -795,6 +804,8 @@ def monitor(
     timestamp: bool = typer.Option(False, "--timestamp", "-t", help="Prefix lines with timestamps."),
     hex_mode: bool = typer.Option(False, "--hex", help="Print raw bytes as hex."),
     no_reconnect: bool = typer.Option(False, "--no-reconnect", help="Exit on disconnect instead of reconnecting."),
+    log_file: Optional[Path] = typer.Option(None, "--log", help="Append monitor output to a log file."),
+    decode: bool = typer.Option(False, "--decode", help="Annotate 0x08xxxxxx Flash addresses via addr2line."),
     rtt: bool = typer.Option(False, "--rtt", help="Attach via `probe-rs attach` for SWD RTT logs."),
     preset: Optional[str] = typer.Option(None, "--preset", "-p", help="CMake preset for RTT/decode ELF lookup."),
     release: bool = typer.Option(False, "--release", "-r", help="Shorthand for `--preset Release`."),
@@ -827,6 +838,13 @@ def monitor(
     eff_port = port or (cfg.monitor.port if cfg else "auto")
     eff_baud = baud or (cfg.monitor.baud if cfg else 115200)
     eff_ts = timestamp or (cfg.monitor.timestamp if cfg else False)
+    decode_elf: Path | None = None
+    if decode:
+        effective_preset = "Release" if release else (preset or (cfg.build.preset if cfg else "Debug"))
+        try:
+            decode_elf = find_elf_artifact(root, effective_preset, explicit_elf=elf)
+        except Exception as exc:
+            _fail(str(exc))
     try:
         run_monitor(
             port=eff_port,
@@ -834,6 +852,8 @@ def monitor(
             timestamp=eff_ts,
             hex_mode=hex_mode,
             reconnect=not no_reconnect,
+            log_file=log_file,
+            decode_elf=decode_elf,
             on_status=console.print,
         )
     except Exception as exc:
