@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import re
 from dataclasses import dataclass, field
@@ -22,7 +23,7 @@ from stm32cube_cli.chip_db import (
     validate_pins,
 )
 from stm32cube_cli.clock_solver import ClockSolution, _default_target_sysclk, solve_clock
-from stm32cube_cli.config import CanConfig, Stm32Config, load_config
+from stm32cube_cli.config import CanConfig, Stm32Config, export_json_schema, load_config
 from stm32cube_cli.packs import (
     SeriesPacks,
     ensure_series_packs,
@@ -330,6 +331,45 @@ def compute_i2c_v2_timing(i2c_clk_hz: int, speed_hz: int) -> tuple[int, float]:
     return legacy, decode_i2c_v2_speed_hz(i2c_clk_hz, legacy)
 
 
+def solve_spi_prescaler(spi_clk_hz: float, max_freq_hz: int) -> tuple[int, float]:
+    """Choose the smallest power-of-2 SPI prescaler (2..256) such that SCK <= max_freq_hz."""
+    for div in (2, 4, 8, 16, 32, 64, 128, 256):
+        actual = spi_clk_hz / div
+        if actual <= max_freq_hz:
+            return div, actual
+    raise ValueError(
+        f"Cannot meet SPI max_freq_hz={max_freq_hz} Hz on clock {spi_clk_hz / 1e6:.3f} MHz "
+        f"(minimum with /256 is {spi_clk_hz / 256:.1f} Hz)"
+    )
+
+
+def solve_tim_freq(tim_clk_hz: float, freq_hz: float, is_32bit: bool = False) -> tuple[int, int, float]:
+    """Compute optimal (prescaler, period, actual_freq_hz) for a target timer update frequency."""
+    max_arr = 0xFFFFFFFF if is_32bit else 0xFFFF
+    total_ticks = tim_clk_hz / freq_hz
+    if total_ticks < 2:
+        raise ValueError(
+            f"Target TIM freq_hz={freq_hz} is too high for timer clock {tim_clk_hz / 1e6:.3f} MHz"
+        )
+    min_psc = max(0, math.ceil(total_ticks / (max_arr + 1)) - 1)
+    if min_psc > 65535:
+        raise ValueError(
+            f"Target TIM freq_hz={freq_hz} is too low for timer clock {tim_clk_hz / 1e6:.3f} MHz"
+        )
+    best: tuple[float, int, int, float] | None = None
+    for psc in range(min_psc, min(65535, min_psc + 64) + 1):
+        arr = max(1, min(max_arr, round(total_ticks / (psc + 1)) - 1))
+        actual = tim_clk_hz / ((psc + 1) * (arr + 1))
+        rel_err = abs(actual - freq_hz) / freq_hz
+        score = (rel_err, psc)
+        if best is None or score < best[:2]:
+            best = (*score, arr, actual)
+        if rel_err == 0.0:
+            break
+    assert best is not None
+    return best[1], best[2], best[3]
+
+
 def determine_enabled_hal_modules(config: Stm32Config, chip: ChipInfo) -> set[str]:
     """Return the set of HAL module identifiers (e.g. 'GPIO', 'UART', 'FDCAN') to enable."""
     modules = {"MODULE", "CORTEX", "DMA", "EXTI", "FLASH", "GPIO", "PWR", "RCC"}
@@ -579,6 +619,7 @@ def generate_project(
         gen_dir / "stm32_it.c": env.get_template("stm32_it.c.j2").render(**ctx),
         gen_dir / "syscalls.c": env.get_template("syscalls.c.j2").render(**ctx),
         gen_dir / "stm32_generated.cmake": env.get_template("stm32_generated.cmake.j2").render(**ctx),
+        gen_dir / "stm32.schema.json": json.dumps(export_json_schema(), indent=2) + "\n",
     }
     if ctx["has_tim_timebase"]:
         rendered[gen_dir / "hal_timebase_tim.c"] = env.get_template("hal_timebase_tim.c.j2").render(**ctx)
@@ -1005,6 +1046,18 @@ def _build_template_context(
                     "af_macro": f"(uint8_t){af}U" if af is not None else "0U",
                 }
             )
+        if series == "h7" and periph.name in ("SPI1", "SPI2", "SPI3"):
+            spi_clk = (clock.input_hz * clock.plln) / (clock.pllm * clock.pllq)
+        elif series == "h7" and periph.name in ("SPI4", "SPI5", "SPI6"):
+            spi_clk = float(clock.pclk2_hz)
+        else:
+            spi_bus = str(periph.rcc.get("bus_clock", "PCLK1")).upper()
+            spi_clk = float(clock.pclk2_hz if "PCLK2" in spi_bus else clock.pclk1_hz)
+        if s.max_freq_hz is not None:
+            prescaler, sck_hz = solve_spi_prescaler(spi_clk, s.max_freq_hz)
+        else:
+            prescaler = s.prescaler if s.prescaler is not None else 16
+            sck_hz = spi_clk / prescaler
         irq_name = resolve_irq_base(periph.interrupts.get("GLOBAL", periph.name), startup_irqs)
         if s.irq:
             _register_nvic_priority(irq_name, s.irq_priority, f"spi.{periph.name}")
@@ -1017,7 +1070,7 @@ def _build_template_context(
                 "data_size_macro": "SPI_DATASIZE_16BIT" if s.data_size == 16 else "SPI_DATASIZE_8BIT",
                 "cpol_macro": "SPI_POLARITY_HIGH" if s.cpol == "high" else "SPI_POLARITY_LOW",
                 "cpha_macro": "SPI_PHASE_2EDGE" if s.cpha == "2edge" else "SPI_PHASE_1EDGE",
-                "prescaler_macro": f"SPI_BAUDRATEPRESCALER_{s.prescaler}",
+                "prescaler_macro": f"SPI_BAUDRATEPRESCALER_{prescaler}",
                 "rcc_enable": _rcc_enable_macro(periph, series),
                 "ports": ports,
                 "pins": pins_ctx,
@@ -1027,16 +1080,8 @@ def _build_template_context(
                 "dmas": dma_by_owner.get(periph.name, []),
             }
         )
-        if series == "h7" and periph.name in ("SPI1", "SPI2", "SPI3"):
-            spi_clk = (clock.input_hz * clock.plln) / (clock.pllm * clock.pllq)
-        elif series == "h7" and periph.name in ("SPI4", "SPI5", "SPI6"):
-            spi_clk = float(clock.pclk2_hz)
-        else:
-            spi_bus = str(periph.rcc.get("bus_clock", "PCLK1")).upper()
-            spi_clk = float(clock.pclk2_hz if "PCLK2" in spi_bus else clock.pclk1_hz)
-        sck_hz = spi_clk / s.prescaler
         periph_summary.append(
-            (periph.name, "SPI", f"SCK={sck_hz / 1e6:.3f} MHz (/{s.prescaler}, {s.mode})")
+            (periph.name, "SPI", f"SCK={sck_hz / 1e6:.3f} MHz (/{prescaler}, {s.mode})")
         )
 
     # I2C
@@ -1127,6 +1172,26 @@ def _build_template_context(
             tim_has_pwm = True
         else:
             tim_has_base = True
+        tim_bus = str(periph.rcc.get("bus_clock", "PCLK1")).upper()
+        if "PCLK2" in tim_bus:
+            tim_pclk, tim_apb_div = clock.pclk2_hz, clock.apb2_div
+        else:
+            tim_pclk, tim_apb_div = clock.pclk1_hz, clock.apb1_div
+        tim_clk = tim_pclk * (1 if tim_apb_div == 1 else 2)
+        if t.freq_hz is not None:
+            is_32bit = ("32" in (periph.block or "")) or (periph.name in ("TIM2", "TIM5"))
+            prescaler, period, tim_freq = solve_tim_freq(tim_clk, t.freq_hz, is_32bit=is_32bit)
+            rel_err = abs(tim_freq - t.freq_hz) / t.freq_hz
+            if rel_err > 0.01:
+                err_pct = (tim_freq - t.freq_hz) / t.freq_hz * 100.0
+                warnings.append(
+                    f"{periph.name} solved freq_hz={tim_freq:.2f} Hz deviates from target {t.freq_hz:.2f} Hz "
+                    f"({err_pct:+.2f}%, PSC={prescaler}, ARR={period})."
+                )
+        else:
+            prescaler = t.prescaler if t.prescaler is not None else 0
+            period = t.period if t.period is not None else 999
+            tim_freq = tim_clk / ((prescaler + 1) * (period + 1))
         irq_raw = periph.interrupts.get("UP") or periph.interrupts.get("GLOBAL") or periph.name
         irq_name = resolve_irq_base(irq_raw, startup_irqs)
         if t.irq:
@@ -1136,8 +1201,8 @@ def _build_template_context(
             {
                 "instance": periph.name,
                 "handle": handle,
-                "prescaler": t.prescaler,
-                "period": t.period,
+                "prescaler": prescaler,
+                "period": period,
                 "channels": ch_list,
                 "ports": ports,
                 "rcc_enable": _rcc_enable_macro(periph, series),
@@ -1146,19 +1211,12 @@ def _build_template_context(
                 "irq_priority": t.irq_priority,
             }
         )
-        tim_bus = str(periph.rcc.get("bus_clock", "PCLK1")).upper()
-        if "PCLK2" in tim_bus:
-            tim_pclk, tim_apb_div = clock.pclk2_hz, clock.apb2_div
-        else:
-            tim_pclk, tim_apb_div = clock.pclk1_hz, clock.apb1_div
-        tim_clk = tim_pclk * (1 if tim_apb_div == 1 else 2)
-        tim_freq = tim_clk / ((t.prescaler + 1) * (t.period + 1))
         tim_mode = "PWM" if ch_list else "Base"
         periph_summary.append(
             (
                 periph.name,
                 f"TIM ({tim_mode})",
-                f"{tim_freq:.2f} Hz (clk={tim_clk / 1e6:.1f} MHz, PSC={t.prescaler}, ARR={t.period})",
+                f"{tim_freq:.2f} Hz (clk={tim_clk / 1e6:.1f} MHz, PSC={prescaler}, ARR={period})",
             )
         )
 
@@ -1298,6 +1356,31 @@ def _build_template_context(
         if legacy_inc.is_dir():
             include_dirs.append(legacy_inc.as_posix())
 
+    # Console (printf redirection)
+    raw_console = config.console.target.strip()
+    console_mode = "none"
+    console_uart_handle = ""
+    if raw_console.lower() == "none":
+        console_mode = "none"
+    elif raw_console.lower() == "itm":
+        if chip.core_name.lower() in ("cm0", "cm0p"):
+            raise ValueError(f"console.target='itm' is not supported on {chip.name} ({chip.core_name}, no SWO/ITM)")
+        console_mode = "itm"
+    else:
+        target_inst = raw_console.upper()
+        matched_uart = next((u for u in uarts if u["instance"].upper() == target_inst), None)
+        if matched_uart is None:
+            avail = ", ".join(u["instance"] for u in uarts) or "none"
+            raise ValueError(
+                f"console.target='{config.console.target}' is not configured in [peripherals.uart] "
+                f"(available: {avail}; or use 'itm' / 'none')"
+            )
+        uart_cfg = next(cfg for k, cfg in config.peripherals.uart.items() if k.upper() == target_inst)
+        if uart_cfg.mode not in ("tx_rx", "tx"):
+            raise ValueError(f"console.target='{target_inst}' must enable TX (mode='tx_rx' or 'tx', got '{uart_cfg.mode}')")
+        console_mode = "uart"
+        console_uart_handle = matched_uart["handle"]
+
     nvic_summary.sort(key=lambda item: (item[0], item[1], item[2]))
 
     return {
@@ -1305,6 +1388,10 @@ def _build_template_context(
         "c_standard": config.project.c_standard,
         "cpp": config.project.cpp,
         "cxx_standard": config.project.cxx_standard,
+        "console_mode": console_mode,
+        "console_uart_handle": console_uart_handle,
+        "console_crlf": config.console.crlf,
+        "console_timeout_ms": config.console.timeout_ms,
         "chip": chip,
         "series": series,
         "clock": clock,

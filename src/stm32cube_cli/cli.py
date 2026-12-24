@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import difflib
+import json
 import os
 import sys
 import tomllib
@@ -24,6 +25,7 @@ from stm32cube_cli.config import (
     BuildConfig,
     CanConfig,
     ClockConfig,
+    ConsoleConfig,
     DmaChannelConfig,
     FlashConfig,
     GpioPinConfig,
@@ -40,6 +42,7 @@ from stm32cube_cli.config import (
     Stm32Config,
     TimConfig,
     UartConfig,
+    export_json_schema,
     load_config,
 )
 from stm32cube_cli.doctor import check_environment
@@ -74,6 +77,7 @@ _CONFIG_MODELS_BY_LOC: dict[str, type[BaseModel]] = {
     "": Stm32Config,
     "project": ProjectConfig,
     "clock": ClockConfig,
+    "console": ConsoleConfig,
     "hal": HalConfig,
     "linker": LinkerConfig,
     "linker.regions.*": LinkerRegionConfig,
@@ -367,6 +371,20 @@ def generate_alias(
 ) -> None:
     """Alias for `gen`."""
     _run_gen(project_dir, refresh_packs)
+
+
+@app.command(name="schema")
+def schema_cmd(
+    output: Optional[Path] = typer.Option(None, "--output", "-o", help="Write JSON Schema to file instead of stdout."),
+) -> None:
+    """Export JSON Schema for stm32.toml editor completion and validation."""
+    text = json.dumps(export_json_schema(), indent=2) + "\n"
+    if output is not None:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(text, encoding="utf-8")
+        console.print(f"[green]Wrote schema[/green] -> {output}")
+    else:
+        print(text, end="")
 
 
 @app.command(name="import-ioc")

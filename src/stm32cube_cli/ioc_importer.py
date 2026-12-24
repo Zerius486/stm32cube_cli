@@ -166,6 +166,15 @@ def render_stm32_toml(cfg: Stm32Config) -> str:
     lines.append(f"pwr_supply = {_toml_str(cfg.clock.pwr_supply)}")
     lines.append("")
 
+    if cfg.console.target.lower() != "none":
+        lines.append("[console]")
+        lines.append(f"target = {_toml_str(cfg.console.target)}")
+        if not cfg.console.crlf:
+            lines.append("crlf = false")
+        if cfg.console.timeout_ms != 100:
+            lines.append(f"timeout_ms = {cfg.console.timeout_ms}")
+        lines.append("")
+
     if cfg.hal.timebase != "SysTick" or cfg.hal.rtos != "none" or cfg.hal.timebase_irq_priority != 15:
         lines.append("[hal]")
         lines.append(f"timebase = {_toml_str(cfg.hal.timebase)}")
@@ -258,7 +267,10 @@ def render_stm32_toml(cfg: Stm32Config) -> str:
             lines.append(f"miso = {_toml_str(s.miso)}")
         if s.mosi:
             lines.append(f"mosi = {_toml_str(s.mosi)}")
-        lines.append(f"prescaler = {s.prescaler}")
+        if s.max_freq_hz is not None:
+            lines.append(f"max_freq_hz = {s.max_freq_hz}")
+        elif s.prescaler is not None:
+            lines.append(f"prescaler = {s.prescaler}")
         lines.append(f"cpol = {_toml_str(s.cpol)}")
         lines.append(f"cpha = {_toml_str(s.cpha)}")
         lines.append(f"data_size = {s.data_size}")
@@ -289,8 +301,13 @@ def render_stm32_toml(cfg: Stm32Config) -> str:
 
     for inst, t in cfg.peripherals.tim.items():
         lines.append(f"[peripherals.tim.{inst}]")
-        lines.append(f"prescaler = {t.prescaler}")
-        lines.append(f"period = {t.period}")
+        if t.freq_hz is not None:
+            lines.append(f"freq_hz = {t.freq_hz}")
+        else:
+            if t.prescaler is not None:
+                lines.append(f"prescaler = {t.prescaler}")
+            if t.period is not None:
+                lines.append(f"period = {t.period}")
         if t.channels:
             ch_str = ", ".join(f'{ch} = {_toml_str(pin)}' for ch, pin in sorted(t.channels.items()))
             lines.append(f"channels = {{ {ch_str} }}")

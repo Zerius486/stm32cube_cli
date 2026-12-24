@@ -1,3 +1,4 @@
+#:schema ./generated/stm32.schema.json
 [project]
 name = "{{ name }}"
 mcu = "{{ mcu }}"
@@ -28,17 +29,6 @@ sysclk_hz = {{ sysclk_hz }}
 # baud = 115200
 # tx = "PA9"
 # rx = "PA10"
-# irq = false
-
-[build]
-preset = "Debug"
-use_printf_float = false
-
-[flash]
-backend = "auto"
-probe = "auto"
-speed_khz = 4000
-
-[monitor]
-port = "auto"
-baud = 115200
+#
+# [console]
+# target = "USART1"

@@ -137,6 +137,14 @@ class UartConfig(_StrictModel):
         return self
 
 
+class ConsoleConfig(_StrictModel):
+    """Standard output (printf) redirection configuration."""
+
+    target: str = "none"  # "none" | "itm" | UART instance name (e.g. "USART1")
+    crlf: bool = True
+    timeout_ms: int = Field(default=100, gt=0)
+
+
 class SpiConfig(_StrictModel):
     """SPI peripheral configuration."""
 
@@ -144,7 +152,8 @@ class SpiConfig(_StrictModel):
     sck: str
     miso: str | None = None
     mosi: str | None = None
-    prescaler: int = 16
+    prescaler: int | None = None
+    max_freq_hz: int | None = Field(default=None, gt=0)
     cpol: Literal["low", "high"] = "low"
     cpha: Literal["1edge", "2edge"] = "1edge"
     data_size: Literal[8, 16] = 8
@@ -164,10 +173,16 @@ class SpiConfig(_StrictModel):
 
     @field_validator("prescaler")
     @classmethod
-    def _validate_prescaler(cls, value: int) -> int:
-        if value not in (2, 4, 8, 16, 32, 64, 128, 256):
+    def _validate_prescaler(cls, value: int | None) -> int | None:
+        if value is not None and value not in (2, 4, 8, 16, 32, 64, 128, 256):
             raise ValueError("SPI prescaler must be a power of 2 between 2 and 256")
         return value
+
+    @model_validator(mode="after")
+    def _check_prescaler_or_freq(self) -> "SpiConfig":
+        if self.prescaler is not None and self.max_freq_hz is not None:
+            raise ValueError("Specify either SPI 'prescaler' or 'max_freq_hz', not both")
+        return self
 
 
 class I2cConfig(_StrictModel):
@@ -190,8 +205,9 @@ class I2cConfig(_StrictModel):
 class TimConfig(_StrictModel):
     """Timer / PWM peripheral configuration."""
 
-    prescaler: int = Field(default=0, ge=0, le=65535)
-    period: int = Field(default=999, ge=1)
+    prescaler: int | None = Field(default=None, ge=0, le=65535)
+    period: int | None = Field(default=None, ge=1)
+    freq_hz: float | None = Field(default=None, gt=0)
     channels: dict[int, str] = Field(default_factory=dict)
     irq: bool = False
     irq_priority: int = Field(default=5, ge=0, le=15)
@@ -208,6 +224,12 @@ class TimConfig(_StrictModel):
                 raise ValueError(f"Unsupported timer channel {ch}; expected 1..4")
             result[ch] = normalize_pin_name(str(pin))
         return result
+
+    @model_validator(mode="after")
+    def _check_freq_or_manual(self) -> "TimConfig":
+        if self.freq_hz is not None and (self.prescaler is not None or self.period is not None):
+            raise ValueError("Specify either TIM 'freq_hz' or manual 'prescaler'/'period', not both")
+        return self
 
 
 class CanConfig(_StrictModel):
@@ -279,6 +301,7 @@ class FlashConfig(_StrictModel):
 
     backend: Literal["auto", "probe-rs", "openocd", "pyocd", "dfu", "uart"] = "auto"
     probe: Literal["auto", "cmsis-dap", "stlink", "jlink"] = "auto"
+    probe_id: str | None = None
     speed_khz: int = Field(default=4000, gt=0)
     address: int = Field(default=0x08000000, ge=0)
     port: str | None = None
@@ -330,12 +353,21 @@ class Stm32Config(_StrictModel):
 
     project: ProjectConfig
     clock: ClockConfig
+    console: ConsoleConfig = Field(default_factory=ConsoleConfig)
     hal: HalConfig = Field(default_factory=HalConfig)
     linker: LinkerConfig = Field(default_factory=LinkerConfig)
     peripherals: PeripheralsConfig = Field(default_factory=PeripheralsConfig)
     build: BuildConfig = Field(default_factory=BuildConfig)
     flash: FlashConfig = Field(default_factory=FlashConfig)
     monitor: MonitorConfig = Field(default_factory=MonitorConfig)
+
+
+def export_json_schema() -> dict[str, Any]:
+    """Export JSON Schema (draft 2020-12) for editor validation/completion of stm32.toml."""
+    schema = Stm32Config.model_json_schema()
+    schema["$schema"] = "https://json-schema.org/draft/2020-12/schema"
+    schema["title"] = "stm32.toml Configuration Schema"
+    return schema
 
 
 def load_config(path: Path) -> Stm32Config:

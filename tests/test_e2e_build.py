@@ -201,14 +201,15 @@ int main(void)
     assert any(inst == "ADC1" and "2ch" in detail for inst, _, detail in chk.periph_summary)
 
     res1 = generate_project(proj)
-    assert len(res1.files_written) == 9
+    assert len(res1.files_written) == 10
     assert res1.warnings == []
     assert (proj / "stm32.lock").is_file()
     assert (proj / "generated" / ".stm32_stamp").is_file()
+    assert (proj / "generated" / "stm32.schema.json").is_file()
 
     res2 = generate_project(proj)
     assert res2.files_written == []
-    assert len(res2.files_unchanged) == 9
+    assert len(res2.files_unchanged) == 10
 
     build = run_build(proj, preset="Debug")
     assert build.elf_path.is_file()

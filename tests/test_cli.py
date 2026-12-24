@@ -250,3 +250,18 @@ def test_format_config_error_typo_suggestion_and_toml_error(tmp_path: Path) -> N
         assert "Invalid stm32.toml syntax" in msg
     else:
         raise AssertionError("Expected TOMLDecodeError")
+
+
+def test_schema_cli_outputs_valid_json(tmp_path: Path) -> None:
+    import json
+
+    r = runner.invoke(cli_mod.app, ["schema"])
+    assert r.exit_code == 0
+    parsed = json.loads(r.output)
+    assert parsed["title"] == "stm32.toml Configuration Schema"
+    assert "console" in parsed["properties"]
+
+    out_file = tmp_path / "stm32.schema.json"
+    r2 = runner.invoke(cli_mod.app, ["schema", "-o", str(out_file)])
+    assert r2.exit_code == 0 and out_file.is_file()
+    assert json.loads(out_file.read_text(encoding="utf-8"))["$schema"].startswith("https://json-schema.org/")

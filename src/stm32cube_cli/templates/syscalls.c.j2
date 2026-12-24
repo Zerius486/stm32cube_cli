@@ -2,6 +2,9 @@
 #include <errno.h>
 #include <stdint.h>
 #include <sys/stat.h>
+{% if console_mode in ("uart", "itm") %}
+#include "board_config.h"
+{% endif %}
 
 extern uint8_t _end;
 
@@ -30,8 +33,50 @@ void *_sbrk(int incr)
 __attribute__((weak)) int _write(int file, char *ptr, int len)
 {
     (void)file;
+{% if console_mode == "uart" %}
+    if ({{ console_uart_handle }}.Instance == NULL || len <= 0)
+    {
+        return len;
+    }
+{% if console_crlf %}
+    int start = 0;
+    for (int i = 0; i < len; ++i)
+    {
+        if (ptr[i] == '\n' && (i == 0 || ptr[i - 1] != '\r'))
+        {
+            if (i > start)
+            {
+                HAL_UART_Transmit(&{{ console_uart_handle }}, (uint8_t *)&ptr[start], (uint16_t)(i - start), {{ console_timeout_ms }}U);
+            }
+            static const uint8_t crlf[2] = { '\r', '\n' };
+            HAL_UART_Transmit(&{{ console_uart_handle }}, (uint8_t *)crlf, 2U, {{ console_timeout_ms }}U);
+            start = i + 1;
+        }
+    }
+    if (len > start)
+    {
+        HAL_UART_Transmit(&{{ console_uart_handle }}, (uint8_t *)&ptr[start], (uint16_t)(len - start), {{ console_timeout_ms }}U);
+    }
+{% else %}
+    HAL_UART_Transmit(&{{ console_uart_handle }}, (uint8_t *)ptr, (uint16_t)len, {{ console_timeout_ms }}U);
+{% endif %}
+    return len;
+{% elif console_mode == "itm" %}
+    for (int i = 0; i < len; ++i)
+    {
+{% if console_crlf %}
+        if (ptr[i] == '\n' && (i == 0 || ptr[i - 1] != '\r'))
+        {
+            ITM_SendChar('\r');
+        }
+{% endif %}
+        ITM_SendChar((uint32_t)(uint8_t)ptr[i]);
+    }
+    return len;
+{% else %}
     (void)ptr;
     return len;
+{% endif %}
 }
 
 __attribute__((weak)) int _read(int file, char *ptr, int len)

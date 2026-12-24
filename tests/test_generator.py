@@ -827,7 +827,8 @@ timebase = "TIM6"
     res1 = gen_mod.generate_project(proj)
     tb_file = proj / "generated" / "hal_timebase_tim.c"
     assert tb_file.is_file()
-    assert len(res1.files_written) == 9
+    assert len(res1.files_written) == 10
+    assert (proj / "generated" / "stm32.schema.json").is_file()
     assert res1.files_unchanged == []
 
     # Backdate mtime to prove unchanged files are not rewritten
@@ -838,7 +839,7 @@ timebase = "TIM6"
 
     res2 = gen_mod.generate_project(proj)
     assert res2.files_written == []
-    assert len(res2.files_unchanged) == 9
+    assert len(res2.files_unchanged) == 10
     assert periph_file.stat().st_mtime == mtime_before
 
     # Switch back to SysTick and add a stale hal_conf from another series
@@ -1151,3 +1152,128 @@ def test_config_stamp_and_needs_regeneration(tmp_path: Path, monkeypatch) -> Non
     lock = proj / "stm32.lock"
     lock.write_text(lock.read_text(encoding="utf-8") + "\n# changed\n", encoding="utf-8")
     assert gen_mod.needs_regeneration(proj) is True
+
+
+def test_console_redirection_and_physical_timing(tmp_path: Path) -> None:
+    from stm32cube_cli.generator import solve_spi_prescaler, solve_tim_freq
+
+    # SPI max_freq_hz solver
+    assert solve_spi_prescaler(80_000_000.0, 10_000_000) == (8, 10_000_000.0)
+    assert solve_spi_prescaler(80_000_000.0, 12_000_000) == (8, 10_000_000.0)
+    with pytest.raises(ValueError, match="Cannot meet SPI max_freq_hz"):
+        solve_spi_prescaler(80_000_000.0, 100_000)
+
+    # TIM freq_hz solver (16-bit and 32-bit)
+    psc16, arr16, freq16 = solve_tim_freq(240_000_000.0, 1000.0, is_32bit=False)
+    assert 0 <= psc16 <= 65535 and 1 <= arr16 <= 65535
+    assert abs(freq16 - 1000.0) < 1e-6
+
+    psc32, arr32, freq32 = solve_tim_freq(240_000_000.0, 1000.0, is_32bit=True)
+    assert psc32 == 0 and arr32 == 239_999
+    assert abs(freq32 - 1000.0) < 1e-6
+
+    with pytest.raises(ValueError, match="too high"):
+        solve_tim_freq(1_000_000.0, 1_000_000.0)
+    with pytest.raises(ValueError, match="too low"):
+        solve_tim_freq(240_000_000.0, 0.01, is_32bit=False)
+
+    # UART console redirection + SPI.max_freq_hz + TIM.freq_hz rendering
+    chip = ChipInfo(
+        name="STM32H723VG",
+        family="STM32H7",
+        line="STM32H723/733",
+        core_name="cm7",
+        memory_regions=[
+            MemoryRegion("FLASH", "flash", 0x08000000, 1048576),
+            MemoryRegion("DTCM", "ram", 0x20000000, 131072),
+        ],
+        peripherals={
+            "USART1": PeripheralInfo(
+                name="USART1",
+                address=0x40011000,
+                kind="usart",
+                version="v4",
+                block="USART",
+                pins=[PinMuxOption("PA9", "TX", 7), PinMuxOption("PA10", "RX", 7)],
+                rcc={"enable": {"field": "USART1EN"}},
+            ),
+            "SPI1": PeripheralInfo(
+                name="SPI1",
+                address=0x40013000,
+                kind="spi",
+                version="v3",
+                block="SPI",
+                pins=[PinMuxOption("PA5", "SCK", 5)],
+                rcc={"enable": {"field": "SPI1EN"}},
+            ),
+            "TIM2": PeripheralInfo(
+                name="TIM2",
+                address=0x40000000,
+                kind="timer",
+                version="v1",
+                block="TIM_GP32",
+                rcc={"bus_clock": "PCLK1", "enable": {"field": "TIM2EN"}},
+            ),
+        },
+        interrupts={},
+    )
+    cfg = Stm32Config.model_validate(
+        {
+            "project": {"name": "con_demo", "mcu": "STM32H723VG"},
+            "clock": {"source": "hsi"},
+            "console": {"target": "USART1", "crlf": True, "timeout_ms": 50},
+            "peripherals": {
+                "uart": {"USART1": {"tx": "PA9", "rx": "PA10"}},
+                "spi": {"SPI1": {"sck": "PA5", "max_freq_hz": 12_000_000}},
+                "tim": {"TIM2": {"freq_hz": 1000.0}},
+            },
+        }
+    )
+    ctx = _build_template_context(
+        config=cfg,
+        chip=chip,
+        clock=solve_clock(chip, cfg.clock),
+        packs=_dummy_packs(tmp_path),
+        cmsis_macro="STM32H723xx",
+        startup_asm=tmp_path / "missing.s",
+        system_c=tmp_path / "system.c",
+        hal_sources=[],
+    )
+    assert ctx["spis"][0]["prescaler_macro"] == "SPI_BAUDRATEPRESCALER_8"
+    assert ctx["tims"][0]["prescaler"] == 0 and ctx["tims"][0]["period"] == 239_999
+    syscalls_c = _jinja_env().get_template("syscalls.c.j2").render(**ctx)
+    assert "HAL_UART_Transmit(&huart1," in syscalls_c
+    assert "50U" in syscalls_c
+    assert "ptr[i - 1] != '\\r'" in syscalls_c
+
+    # ITM console rendering
+    cfg_itm = Stm32Config.model_validate(
+        {"project": {"name": "itm", "mcu": "STM32H723VG"}, "clock": {"source": "hsi"}, "console": {"target": "itm"}}
+    )
+    ctx_itm = _build_template_context(cfg_itm, chip, solve_clock(chip, cfg_itm.clock))
+    assert "ITM_SendChar" in _jinja_env().get_template("syscalls.c.j2").render(**ctx_itm)
+
+    # ITM rejected on Cortex-M0
+    cm0_chip = ChipInfo(
+        name="STM32F030F4",
+        family="STM32F0",
+        line="STM32F030",
+        core_name="cm0",
+        memory_regions=[MemoryRegion("FLASH", "flash", 0x08000000, 16384), MemoryRegion("SRAM", "ram", 0x20000000, 4096)],
+        peripherals={},
+        interrupts={},
+    )
+    with pytest.raises(ValueError, match="no SWO/ITM"):
+        _build_template_context(cfg_itm, cm0_chip, solve_clock(cm0_chip, cfg_itm.clock))
+
+    # RX-only UART rejected for console
+    cfg_rx = Stm32Config.model_validate(
+        {
+            "project": {"name": "rx", "mcu": "STM32H723VG"},
+            "clock": {"source": "hsi"},
+            "console": {"target": "USART1"},
+            "peripherals": {"uart": {"USART1": {"mode": "rx", "rx": "PA10"}}},
+        }
+    )
+    with pytest.raises(ValueError, match="must enable TX"):
+        _build_template_context(cfg_rx, chip, solve_clock(chip, cfg_rx.clock))

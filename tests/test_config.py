@@ -170,3 +170,29 @@ def test_clock_required_and_hse_validation(tmp_path: Path) -> None:
     cfg = load_config(hsi_ok)
     assert cfg.clock.source == "hsi"
     assert cfg.clock.hse_hz is None
+
+
+def test_spi_tim_mutual_exclusion_and_schema_export() -> None:
+    from stm32cube_cli.config import Stm32Config, export_json_schema
+
+    with pytest.raises(ValidationError, match="either SPI 'prescaler' or 'max_freq_hz'"):
+        Stm32Config.model_validate(
+            {
+                "project": {"name": "x", "mcu": "STM32H723VG"},
+                "clock": {"source": "hsi"},
+                "peripherals": {"spi": {"SPI1": {"sck": "PA5", "prescaler": 8, "max_freq_hz": 10_000_000}}},
+            }
+        )
+
+    with pytest.raises(ValidationError, match="either TIM 'freq_hz' or manual"):
+        Stm32Config.model_validate(
+            {
+                "project": {"name": "x", "mcu": "STM32H723VG"},
+                "clock": {"source": "hsi"},
+                "peripherals": {"tim": {"TIM2": {"freq_hz": 1000.0, "period": 999}}},
+            }
+        )
+
+    schema = export_json_schema()
+    assert schema["$schema"] == "https://json-schema.org/draft/2020-12/schema"
+    assert "console" in schema["properties"]
