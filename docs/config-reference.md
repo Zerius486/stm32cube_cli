@@ -1,6 +1,6 @@
 # `stm32.toml` 配置参考 (`Config Reference`)
 
-`stm32.toml` 采用严格校验模式（`extra="forbid"`），未知字段或非法引脚格式会在 `stm32 gen` 前立即报错。
+`stm32.toml` 采用严格校验模式（`extra="forbid"`），未知字段或非法引脚格式会在 `stm32 gen` 前立即报错并给出拼写建议。新工程首行会自动写入 `#:schema ./generated/stm32.schema.json`，也可随时运行 `stm32 schema` 导出 JSON Schema 供编辑器补全与校验。
 
 ---
 
@@ -58,7 +58,23 @@ pwr_supply = "ldo"      # "ldo" | "smps"（STM32H7 电源配置）
 
 ---
 
-## 3. `[hal]`
+## 3. `[console]`
+
+1 行配置接管 `printf`（重写弱符号 `_write()`）：
+
+```toml
+[console]
+target = "USART1"       # "none" | "itm" | 已配置的 UART/USART 实例名
+crlf = true             # 自动将孤立 '\n' 转为 '\r\n'
+timeout_ms = 100        # HAL_UART_Transmit 超时时间（ms）
+```
+
+- `target = "itm"` 通过 CMSIS `ITM_SendChar` 输出 SWO 日志（不支持 Cortex-M0/M0+）。
+- 指定 UART 实例时要求对应外设已在 `[peripherals.uart]` 中启用 TX（`mode = "tx_rx"` 或 `"tx"`）。
+
+---
+
+## 4. `[hal]`
 
 用于对接 FreeRTOS 等 RTOS 或替换 HAL 1ms 滴答定时器：
 
@@ -74,7 +90,7 @@ rtos = "freertos"       # "none" | "freertos"
 
 ---
 
-## 4. `[linker]`
+## 5. `[linker]`
 
 用于切换主 RAM（如 H7 从 `DTCM` 切换到 `AXISRAM`）、合并自定义内存区域与声明自定义链接段：
 
@@ -115,7 +131,7 @@ noload = true
 
 ---
 
-## 5. `[peripherals.*]` 与 DMA 配置
+## 6. `[peripherals.*]` 与 DMA 配置
 
 ### 5.1 GPIO / EXTI (`[peripherals.gpio.<name>]`)
 
@@ -167,7 +183,8 @@ mode = "master"         # master | slave
 sck = "PB13"
 miso = "PB14"
 mosi = "PB15"
-prescaler = 8           # 2 | 4 | 8 | 16 | 32 | 64 | 128 | 256
+prescaler = 8           # 与 max_freq_hz 互斥；可选 2 | 4 | 8 | 16 | 32 | 64 | 128 | 256
+# max_freq_hz = 10000000 # 按实际总线时钟自动选择不超过上限的最小 2 的幂分频
 cpol = "high"           # low | high
 cpha = "2edge"          # 1edge | 2edge
 data_size = 8           # 8 | 16
@@ -196,8 +213,9 @@ irq_priority = 5        # 0..15（同时作用于 EV 与 ER 中断）
 
 ```toml
 [peripherals.tim.TIM3]
-prescaler = 239
-period = 9999
+prescaler = 239         # 与 freq_hz 互斥
+period = 9999           # 与 freq_hz 互斥
+# freq_hz = 1000        # 按定时器输入时钟自动求解最优 PSC/ARR（兼容 16/32 位定时器）
 channels = { 4 = "PB1" } # 无 channels 时生成 HAL_TIM_Base_Init，有 channels 时生成 PWM
 irq = false
 irq_priority = 5        # 0..15（同时作用于 Base 与 PWM 模式）
@@ -236,7 +254,7 @@ mode = "circular"       # H7 自动设置 ADC_CONVERSIONDATA_DMA_CIRCULAR / _DMA
 
 ---
 
-## 6. `[build]` / `[flash]` / `[monitor]`
+## 7. `[build]` / `[flash]` / `[monitor]`
 
 ```toml
 [build]
@@ -250,6 +268,7 @@ stack_size = 0x1000
 [flash]
 backend = "auto"        # auto | probe-rs | openocd | pyocd | dfu | uart
 probe = "auto"          # auto | cmsis-dap | stlink | jlink
+# probe_id = "00112233" # 可选：多探针场景按序列号选择探针
 speed_khz = 4000
 address = 0x08000000
 # port = "/dev/ttyUSB0"

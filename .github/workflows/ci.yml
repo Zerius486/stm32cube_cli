@@ -73,12 +73,18 @@ jobs:
       - name: Check toolchain environment
         run: uv run --python 3.13 stm32 doctor
 
-      - name: Fetch STM32H723VG metadata and H7 HAL/CMSIS packs
+      - name: Fetch STM32 H7/F4/G4/F1 metadata and HAL/CMSIS packs
         run: |
           uv run --python 3.13 stm32 chip info STM32H723VG
           uv run --python 3.13 stm32 pack fetch h7
+          uv run --python 3.13 stm32 chip info STM32F407VG
+          uv run --python 3.13 stm32 pack fetch f4
+          uv run --python 3.13 stm32 chip info STM32G431CB
+          uv run --python 3.13 stm32 pack fetch g4
+          uv run --python 3.13 stm32 chip info STM32F103C8
+          uv run --python 3.13 stm32 pack fetch f1
 
-      - name: Verify E2E prerequisites and run cross-compile test
+      - name: Verify E2E prerequisites and run cross-compile tests
         run: |
-          uv run --python 3.13 python -c "from tests.test_e2e_build import _h7_cpp_e2e_ready; assert _h7_cpp_e2e_ready(), 'E2E prerequisites missing'"
+          uv run --python 3.13 python -c "from tests.test_e2e_build import _all_series_e2e_ready; assert _all_series_e2e_ready(), 'E2E prerequisites missing'"
           uv run --python 3.13 pytest -v tests/test_e2e_build.py

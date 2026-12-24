@@ -46,7 +46,8 @@ flowchart LR
 | 模块 | 路径 | 核心职责 |
 | :--- | :--- | :--- |
 | 配置模型 | `src/stm32cube_cli/config.py` | Pydantic v2 严格校验 `stm32.toml`（GPIO/UART/SPI/I2C/TIM/CAN/ADC/DMA/HAL/Linker） |
-| 路径与缓存 | `src/stm32cube_cli/paths.py` | 基于 `platformdirs` 的跨平台缓存目录管理及工程根目录向上探测 |
+| 开发板预设 | `src/stm32cube_cli/boards.py` | 精选开发板预设（MCU、晶振、默认主频、LED 与调试串口） |
+| 路径与缓存 | `src/stm32cube_cli/paths.py` | 基于 `platformdirs` 的跨平台缓存、离线开关、GitHub 镜像重写与根目录探测 |
 | 芯片数据库 | `src/stm32cube_cli/chip_db.py` | 芯片 JSON 拉取解析、Cortex-M 编译参数映射、引脚 AF 检查、DMA 校验与自动分配 |
 | 官方固件包管理 | `src/stm32cube_cli/packs.py` | 模块化 ST HAL/CMSIS 拉取、CMSIS 设备宏匹配、启动汇编中断向量大小写提取 |
 | 时钟树求解器 | `src/stm32cube_cli/clock_solver.py` | H7 / F4 / G4 / F1 PLL 与总线分频自动求解，支持手工参数覆盖与 HSI 回落 |
@@ -69,4 +70,4 @@ flowchart LR
 └── packs/      # cmsis-core/、cmsis-device-<series>/、stm32<series>xx-hal-driver/
 ```
 
-当所需芯片和系列的包已缓存后，`stm32 init`、`stm32 gen`、`stm32 build` 与 `stm32 size` 均可完全离线运行。
+当所需芯片和系列的包已缓存后，配合 `--offline` 或 `STM32CUBE_CLI_OFFLINE=1`，`stm32 init`、`stm32 check`、`stm32 gen`、`stm32 build`、`stm32 run` 与 `stm32 size` 均可完全离线运行。

@@ -8,28 +8,45 @@ from pathlib import Path
 
 import pytest
 
+from stm32cube_cli.boards import get_board_preset
 from stm32cube_cli.builder import run_build
 from stm32cube_cli.generator import check_project, generate_project, init_project
 from stm32cube_cli.paths import get_chips_cache_dir, get_packs_cache_dir
 from stm32cube_cli.size_analyzer import analyze_elf_size
 
 
-def _h7_e2e_ready() -> bool:
-    for tool in ("arm-none-eabi-gcc", "cmake", "ninja", "arm-none-eabi-nm", "arm-none-eabi-size"):
+def _series_e2e_ready(chip_id: str, series: str, require_gxx: bool = False) -> bool:
+    tools = ["arm-none-eabi-gcc", "cmake", "ninja", "arm-none-eabi-nm", "arm-none-eabi-size"]
+    if require_gxx:
+        tools.append("arm-none-eabi-g++")
+    for tool in tools:
         if not shutil.which(tool):
             return False
-    if not (get_chips_cache_dir() / "STM32H723VG.json").is_file():
+    if not (get_chips_cache_dir() / f"{chip_id}.json").is_file():
         return False
     packs_root = get_packs_cache_dir()
-    for repo in ("cmsis-core", "cmsis-device-h7", "stm32h7xx-hal-driver"):
+    for repo in ("cmsis-core", f"cmsis-device-{series}", f"stm32{series}xx-hal-driver"):
         repo_dir = packs_root / repo
         if not repo_dir.is_dir() or not any(d.is_dir() and any(d.iterdir()) for d in repo_dir.iterdir()):
             return False
     return True
 
 
+def _h7_e2e_ready() -> bool:
+    return _series_e2e_ready("STM32H723VG", "h7")
+
+
 def _h7_cpp_e2e_ready() -> bool:
-    return _h7_e2e_ready() and shutil.which("arm-none-eabi-g++") is not None
+    return _series_e2e_ready("STM32H723VG", "h7", require_gxx=True)
+
+
+def _all_series_e2e_ready() -> bool:
+    return (
+        _series_e2e_ready("STM32H723VG", "h7", require_gxx=True)
+        and _series_e2e_ready("STM32F407VG", "f4")
+        and _series_e2e_ready("STM32G431CB", "g4")
+        and _series_e2e_ready("STM32F103C8", "f1")
+    )
 
 
 @pytest.mark.skipif(not _h7_e2e_ready(), reason="arm-none-eabi-gcc/cmake/ninja or cached H7 pack not available")
@@ -49,6 +66,9 @@ cpp = false
 source = "hse"
 hse_hz = 25000000
 sysclk_hz = 480000000
+
+[console]
+target = "USART1"
 
 [hal]
 timebase = "TIM6"
@@ -116,7 +136,7 @@ mode = "master"
 sck = "PB13"
 miso = "PB14"
 mosi = "PB15"
-prescaler = 8
+max_freq_hz = 10000000
 irq = true
 irq_priority = 4
 
@@ -128,8 +148,7 @@ irq = true
 irq_priority = 6
 
 [peripherals.tim.TIM2]
-prescaler = 239
-period = 999
+freq_hz = 1000
 irq = true
 irq_priority = 7
 
@@ -164,6 +183,7 @@ preset = "Debug"
     # Override weak handlers with strong definitions in user code
     (proj / "src" / "main.c").write_text(
         """
+#include <stdio.h>
 #include "board_config.h"
 
 __attribute__((section(".dma_buffer"))) static uint8_t g_dma_buf[64];
@@ -187,6 +207,7 @@ void Error_Handler(void)
 int main(void)
 {
     board_init();
+    printf("boot %lu\\n", (unsigned long)HAL_GetTick());
     (void)g_dma_buf;
     (void)g_param_slot;
     while (1) {}
@@ -227,6 +248,8 @@ int main(void)
     ).stdout
     assert " T Error_Handler\n" in nm_out
     assert " T HardFault_Handler\n" in nm_out
+    assert " W _write\n" in nm_out
+    assert (proj / "compile_commands.json").exists()
 
     # Editing stm32.toml triggers automatic regeneration during run_build without manual gen
     toml_path = proj / "stm32.toml"
@@ -293,3 +316,130 @@ int main(void)
 
     report = analyze_elf_size(proj, build.elf_path, top_n=20)
     assert "FLASH" in [r.name for r in report.regions]
+
+
+@pytest.mark.skipif(not _h7_e2e_ready(), reason="H7 toolchain or cache not available")
+def test_weact_h723vg_board_preset_e2e(tmp_path: Path) -> None:
+    b = get_board_preset("weact-h723vg")
+    proj = tmp_path / "weact_h723"
+    init_project(
+        proj,
+        name="weact_h723",
+        mcu=b.mcu,
+        clock_source=b.clock_source,
+        hse_hz=b.hse_hz,
+        sysclk_hz=b.sysclk_hz,
+        board=b,
+        offline=True,
+    )
+    (proj / "src" / "main.c").write_text(
+        '#include <stdio.h>\n#include "board_config.h"\nint main(void) { board_init(); printf("ok\\n"); while (1) {} }\n',
+        encoding="utf-8",
+    )
+    build = run_build(proj, preset="Debug", offline=True)
+    assert build.elf_path.name == "weact_h723.elf"
+    assert build.bin_path is not None and build.bin_path.is_file()
+
+
+@pytest.mark.skipif(not _series_e2e_ready("STM32F407VG", "f4"), reason="F4 pack/chip metadata not cached")
+def test_f407_e2e_console_and_physical_timing(tmp_path: Path) -> None:
+    proj = tmp_path / "f407_e2e"
+    init_project(proj, name="f407_e2e", mcu="STM32F407VG", clock_source="hse", hse_hz=8_000_000, offline=True)
+    (proj / "stm32.toml").write_text(
+        """
+[project]
+name = "f407_e2e"
+mcu = "STM32F407VG"
+
+[clock]
+source = "hse"
+hse_hz = 8000000
+
+[console]
+target = "USART1"
+
+[peripherals.uart.USART1]
+baud = 115200
+tx = "PA9"
+rx = "PA10"
+
+[peripherals.spi.SPI1]
+mode = "master"
+sck = "PA5"
+miso = "PA6"
+mosi = "PA7"
+max_freq_hz = 12000000
+
+[peripherals.tim.TIM2]
+freq_hz = 1000
+""",
+        encoding="utf-8",
+    )
+    (proj / "src" / "main.c").write_text(
+        '#include <stdio.h>\n#include "board_config.h"\nint main(void) { board_init(); printf("f4\\n"); while (1) {} }\n',
+        encoding="utf-8",
+    )
+    build = run_build(proj, preset="Debug", offline=True)
+    assert build.elf_path.is_file()
+
+
+@pytest.mark.skipif(not _series_e2e_ready("STM32G431CB", "g4"), reason="G4 pack/chip metadata not cached")
+def test_g431_e2e_fdcan_and_console(tmp_path: Path) -> None:
+    proj = tmp_path / "g431_e2e"
+    init_project(proj, name="g431_e2e", mcu="STM32G431CB", clock_source="hse", hse_hz=24_000_000, offline=True)
+    (proj / "stm32.toml").write_text(
+        """
+[project]
+name = "g431_e2e"
+mcu = "STM32G431CB"
+
+[clock]
+source = "hse"
+hse_hz = 24000000
+
+[console]
+target = "USART1"
+
+[peripherals.uart.USART1]
+baud = 115200
+tx = "PA9"
+rx = "PA10"
+
+[peripherals.can.FDCAN1]
+tx = "PA12"
+rx = "PA11"
+baud = 1000000
+
+[peripherals.tim.TIM2]
+freq_hz = 500
+""",
+        encoding="utf-8",
+    )
+    (proj / "src" / "main.c").write_text(
+        '#include <stdio.h>\n#include "board_config.h"\nint main(void) { board_init(); printf("g4\\n"); while (1) {} }\n',
+        encoding="utf-8",
+    )
+    build = run_build(proj, preset="Debug", offline=True)
+    assert build.elf_path.is_file()
+
+
+@pytest.mark.skipif(not _series_e2e_ready("STM32F103C8", "f1"), reason="F1 pack/chip metadata not cached")
+def test_f103_e2e_bluepill_preset(tmp_path: Path) -> None:
+    b = get_board_preset("bluepill-f103c8")
+    proj = tmp_path / "f103_e2e"
+    init_project(
+        proj,
+        name="f103_e2e",
+        mcu=b.mcu,
+        clock_source=b.clock_source,
+        hse_hz=b.hse_hz,
+        sysclk_hz=b.sysclk_hz,
+        board=b,
+        offline=True,
+    )
+    (proj / "src" / "main.c").write_text(
+        '#include <stdio.h>\n#include "board_config.h"\nint main(void) { board_init(); printf("f1\\n"); while (1) {} }\n',
+        encoding="utf-8",
+    )
+    build = run_build(proj, preset="Debug", offline=True)
+    assert build.elf_path.is_file()

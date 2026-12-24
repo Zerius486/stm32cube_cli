@@ -13,7 +13,8 @@
 - **彻底脱离 Cube 套件**：无需安装庞大的 STM32CubeMX / STM32CubeCLT，通过模块化方式直接按需缓存 ST 官方仓库（`cmsis-core`、`cmsis-device-<series>`、`stm32<series>xx-hal-driver`），并通过 `stm32.lock` 锁定精确版本实现可复现构建。
 - **芯片元数据驱动校验**：基于 [`embassy-rs/stm32-data-generated`](https://github.com/embassy-rs/stm32-data-generated) 芯片 JSON 自动验证引脚复用（AF）、引脚冲突、DMA Stream/DMAMUX 合法性，支持离线缓存运行。
 - **生成与业务物理隔离**：`stm32 gen` 仅输出到 `generated/`（裁剪后的 `hal_conf.h`、`linker.ld`、时钟树、外设/DMA 初始化、`hal_timebase_tim.c`、`stm32_generated.cmake`），永远不覆写 `src/`，告别 `USER CODE BEGIN/END`。
-- **声明式进阶能力**：内置 H7/F4/G4/F1 自动 PLL 求解、DMA/DMAMUX 自动分配与冲突检查、FreeRTOS 专用硬件定时器 HAL 时基（如 `TIM6`）、以及自定义链接段（如 H7 `RAM_D2` + `.dma_buffer`）。
+- **声明式进阶能力**：内置 H7/F4/G4/F1 自动 PLL 求解、`TIM.freq_hz` / `SPI.max_freq_hz` 物理量求解、1 行 `[console]` 串口/ITM `printf` 重定向、DMA/DMAMUX 自动分配与冲突检查、FreeRTOS 专用硬件定时器 HAL 时基、自定义链接段与 JSON Schema 补全（`stm32 schema`）。
+- **高频开发闭环**：内置 `stm32 run`（按需生成 → 构建 → 烧录 → 串口/RTT 日志监视）、`stm32 clean`、8 块常用开发板预设（`--board`）、构建后 Flash/RAM 增量条、离线模式与 GitHub 镜像支持。
 - **CubeMX `.ioc` 一次性迁移**：`stm32 import-ioc` 自动将已有 `.ioc` 转换为干净的 `stm32.toml` 并报告未自动覆盖项，便于存量工程平滑去 Cube 化。
 - **现成 CMake 工程零配置兼容**：无需 `stm32.toml`，`build` / `size` / `flash` / `reset` / `erase` / `monitor` / `debug` 可直接在现有 CMake STM32 工程中工作。
 - **多后端烧录与内置串口 ISP**：统一封装 `probe-rs`、`pyocd`、`openocd`（覆盖 CMSIS-DAP / ST-Link / J-Link）、`dfu-util`（USB DFU）以及纯 Python 实现的 **STM32 AN3155 UART Bootloader** 烧录器。
@@ -36,6 +37,7 @@ stm32cube_cli/
 │   ├── cli.py                       # Typer CLI 入口与 Rich 终端输出
 │   ├── config.py                    # Pydantic v2 配置模型与校验
 │   ├── paths.py                     # 跨平台全局缓存与工程根目录探测
+│   ├── boards.py                    # 精选开发板预设（Nucleo / WeAct / RoboMaster / Pill）
 │   ├── chip_db.py                   # stm32-data-generated 查询、AF 与 DMA 校验分配
 │   ├── packs.py                     # ST 官方模块化 HAL/CMSIS 仓库拉取与向量表解析
 │   ├── clock_solver.py              # H7 / F4 / G4 / F1 时钟树与 PLL 求解器
@@ -83,19 +85,18 @@ stm32 doctor
 ### 方式一：创建全新零 Cube 工程
 
 ```bash
-# 1. 创建工程（必须显式指定 --clock hse/hsi；使用 hse 时须指定 --hse 晶振频率）
-stm32 init my_robot --mcu STM32H723ZG --clock hse --hse 25000000 --sysclk 480000000
+# 1. 创建工程（使用内置板卡预设，或显式传入 --mcu 与 --clock/--hse）
+stm32 init my_robot --board weact-h723vg
 cd my_robot
 
-# 2. 编辑 stm32.toml 配置时钟、HAL 时基、链接段与外设/DMA
-# 3. 编译（检测到 stm32.toml / stm32.lock 变更时自动增量生成 generated/）
-stm32 build
+# 2. 一键完成按需增量生成 → 编译（含 Flash/RAM 增量条）→ 烧录 → 串口监视（加 --rtt 走 probe-rs RTT）
+stm32 run
 
-# 4. 查看各内存域占用柱状图与最大符号（支持 C++ 符号 demangle）
+# 3. 常用辅助命令
 stm32 size --top 10
-
-# 5. 烧录并立即打开串口监视器
-stm32 flash --monitor
+stm32 chip pin PA9              # 在工程目录内自动读取当前 MCU 反查引脚复用
+stm32 monitor --decode --log uart.log
+stm32 clean --preset Debug
 ```
 
 ### 方式二：从已有 CubeMX `.ioc` 工程迁移
