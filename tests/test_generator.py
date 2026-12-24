@@ -968,3 +968,85 @@ def test_project_fields_cpp_flags_and_gitignore(tmp_path: Path, monkeypatch) -> 
     assert "-Wl,-Map=${CMAKE_BINARY_DIR}/renamed_fw.map" in gen_cmake
     assert "$<TARGET_FILE_BASE_NAME:${TARGET_NAME}>.bin" in gen_cmake
     assert "$<TARGET_FILE_BASE_NAME:${TARGET_NAME}>.hex" in gen_cmake
+
+
+def test_generate_project_pack_lock_precedence(tmp_path: Path, monkeypatch) -> None:
+    from stm32cube_cli import generator as gen_mod
+
+    proj = tmp_path / "lock_proj"
+    proj.mkdir()
+    packs_dir = tmp_path / "packs"
+    packs_dir.mkdir()
+    (packs_dir / "stm32h7xx_hal_conf_template.h").write_text(
+        "#define HAL_MODULE_ENABLED\n#define HSE_VALUE ((uint32_t)25000000)\n#define TICK_INT_PRIORITY 0U\n",
+        encoding="utf-8",
+    )
+    (packs_dir / "stm32h7xx_hal.c").write_text("// stub", encoding="utf-8")
+    startup = packs_dir / "startup_stm32h723xx.s"
+    startup.write_text("", encoding="utf-8")
+    system_c = packs_dir / "system_stm32h7xx.c"
+    system_c.write_text("// stub", encoding="utf-8")
+
+    chip = _make_full_h7_chip()
+    seen: list[dict[str, object]] = []
+
+    def _fake_ensure(series, hal_version=None, cmsis_version=None, cmsis_device_version=None, refresh=False):
+        seen.append(
+            {
+                "series": series,
+                "hal": hal_version,
+                "core": cmsis_version,
+                "dev": cmsis_device_version,
+                "refresh": refresh,
+            }
+        )
+        return SeriesPacks(
+            series=series,
+            cmsis_core_dir=packs_dir,
+            cmsis_core_include=packs_dir,
+            cmsis_device_dir=packs_dir,
+            cmsis_device_include=packs_dir,
+            hal_driver_dir=packs_dir,
+            hal_driver_include=packs_dir,
+            hal_driver_src=packs_dir,
+            cmsis_core_version=cmsis_version or "v5.9.0",
+            cmsis_device_version=cmsis_device_version or "v1.10.8",
+            hal_driver_version=hal_version or "v1.11.7",
+        )
+
+    monkeypatch.setattr(gen_mod, "get_chip_info_safe", lambda _mcu: chip)
+    monkeypatch.setattr(gen_mod, "ensure_series_packs", _fake_ensure)
+    monkeypatch.setattr(gen_mod, "resolve_device_files", lambda _p, _m: ("STM32H723xx", startup, system_c))
+
+    # 1. Cold lock: resolves defaults and writes stm32.lock
+    toml = proj / "stm32.toml"
+    toml.write_text('[project]\nname = "lk"\nmcu = "STM32H723ZG"\n\n[clock]\nsource = "hsi"\n', encoding="utf-8")
+    gen_mod.generate_project(proj)
+    assert seen[-1] == {"series": "h7", "hal": None, "core": None, "dev": None, "refresh": False}
+    assert (proj / "stm32.lock").is_file()
+
+    # 2. Warm lock: passes locked versions
+    gen_mod.generate_project(proj)
+    assert seen[-1] == {"series": "h7", "hal": "v1.11.7", "core": "v5.9.0", "dev": "v1.10.8", "refresh": False}
+
+    # 3. stm32.toml override wins over stm32.lock
+    toml.write_text(
+        '[project]\nname = "lk"\nmcu = "STM32H723ZG"\nhal_version = "v1.11.5"\n'
+        'cmsis_device_version = "v1.10.6"\n\n[clock]\nsource = "hsi"\n',
+        encoding="utf-8",
+    )
+    gen_mod.generate_project(proj)
+    assert seen[-1] == {"series": "h7", "hal": "v1.11.5", "core": "v5.9.0", "dev": "v1.10.6", "refresh": False}
+
+    # 4. refresh_packs=True skips lock (but keeps stm32.toml overrides)
+    gen_mod.generate_project(proj, refresh_packs=True)
+    assert seen[-1] == {"series": "h7", "hal": "v1.11.5", "core": None, "dev": "v1.10.6", "refresh": True}
+
+    # 5. Mismatched series lock is ignored
+    (proj / "stm32.lock").write_text(
+        'version = 1\nseries = "f4"\n\n[packs]\ncmsis_core = "v5.9.0"\ncmsis_device = "v2.6.9"\nhal_driver = "v1.8.6"\n',
+        encoding="utf-8",
+    )
+    toml.write_text('[project]\nname = "lk"\nmcu = "STM32H723ZG"\n\n[clock]\nsource = "hsi"\n', encoding="utf-8")
+    gen_mod.generate_project(proj)
+    assert seen[-1] == {"series": "h7", "hal": None, "core": None, "dev": None, "refresh": False}

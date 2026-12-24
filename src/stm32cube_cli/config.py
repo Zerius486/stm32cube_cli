@@ -34,6 +34,7 @@ class ProjectConfig(_StrictModel):
     cxx_standard: str = "17"
     hal_version: str | None = None
     cmsis_version: str | None = None
+    cmsis_device_version: str | None = None
     extra_hal_modules: list[str] = Field(default_factory=list)
 
 

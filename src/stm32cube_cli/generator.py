@@ -23,9 +23,11 @@ from stm32cube_cli.config import CanConfig, Stm32Config, load_config
 from stm32cube_cli.packs import (
     SeriesPacks,
     ensure_series_packs,
+    load_pack_lock,
     parse_startup_irq_handlers,
     resolve_device_files,
     resolve_irq_base,
+    write_pack_lock,
 )
 
 _HAL_MODULE_DEFINE_RE = re.compile(
@@ -497,12 +499,17 @@ def generate_project(
     validate_pins(chip, config)
 
     clock = solve_clock(chip, config.clock)
+    lock = None if refresh_packs else load_pack_lock(project_root)
+    if lock is not None and lock.series != chip.series:
+        lock = None
     packs = ensure_series_packs(
         chip.series,
-        hal_version=config.project.hal_version,
-        cmsis_version=config.project.cmsis_version,
+        hal_version=config.project.hal_version or (lock.hal_driver if lock else None),
+        cmsis_version=config.project.cmsis_version or (lock.cmsis_core if lock else None),
+        cmsis_device_version=config.project.cmsis_device_version or (lock.cmsis_device if lock else None),
         refresh=refresh_packs,
     )
+    write_pack_lock(project_root, packs)
     cmsis_macro, startup_asm, system_c = resolve_device_files(packs, chip.name)
     enabled_modules = determine_enabled_hal_modules(config, chip)
 

@@ -20,7 +20,7 @@ from stm32cube_cli.flasher import list_probes, run_debug_session, run_erase, run
 from stm32cube_cli.generator import check_project, generate_project, init_project
 from stm32cube_cli.ioc_importer import import_ioc_to_dir
 from stm32cube_cli.monitor import run_monitor
-from stm32cube_cli.packs import clean_cached_packs, ensure_series_packs, list_cached_packs
+from stm32cube_cli.packs import clean_cached_packs, ensure_series_packs, list_cached_packs, load_pack_lock, write_pack_lock
 from stm32cube_cli.paths import find_project_root, find_stm32_toml, get_cache_dir
 from stm32cube_cli.size_analyzer import analyze_elf_size
 
@@ -631,15 +631,58 @@ def pack_list() -> None:
 @pack_app.command("fetch")
 def pack_fetch(
     series: str = typer.Argument(..., help="STM32 series (e.g. h7, f4, g4, f1)."),
-    hal_version: Optional[str] = typer.Option(None, "--hal-version", help="Specific HAL/device tag."),
+    hal_version: Optional[str] = typer.Option(None, "--hal-version", help="Specific stm32<series>xx-hal-driver tag."),
+    cmsis_device_version: Optional[str] = typer.Option(
+        None, "--cmsis-device-version", help="Specific cmsis-device-<series> tag."
+    ),
+    cmsis_version: Optional[str] = typer.Option(None, "--cmsis-version", help="Specific cmsis-core tag."),
     refresh: bool = typer.Option(False, "--refresh", help="Force re-download."),
 ) -> None:
     """Download and cache modular CMSIS + HAL packs for a series."""
     try:
-        packs = ensure_series_packs(series.lower(), hal_version=hal_version, refresh=refresh)
+        packs = ensure_series_packs(
+            series.lower(),
+            hal_version=hal_version,
+            cmsis_version=cmsis_version,
+            cmsis_device_version=cmsis_device_version,
+            refresh=refresh,
+        )
     except Exception as exc:
         _fail(str(exc))
     console.print(f"[green]Cached packs for STM32{packs.series.upper()}[/green]:")
+    console.print(f"  cmsis-core: {packs.cmsis_core_version}")
+    console.print(f"  cmsis-device-{packs.series}: {packs.cmsis_device_version}")
+    console.print(f"  stm32{packs.series}xx-hal-driver: {packs.hal_driver_version}")
+
+
+@pack_app.command("lock")
+def pack_lock(
+    project_dir: Optional[Path] = typer.Option(None, "--dir", "-C", help="Project directory."),
+    refresh: bool = typer.Option(False, "--refresh", help="Re-resolve and update stm32.lock."),
+) -> None:
+    """Resolve and write stm32.lock for reproducible HAL/CMSIS pack versions."""
+    root = (project_dir or find_project_root()).resolve()
+    toml_path = root / "stm32.toml"
+    if not toml_path.is_file():
+        _fail(f"Missing stm32.toml in {root}")
+    try:
+        cfg = load_config(toml_path)
+        info = get_chip_info(cfg.project.mcu)
+        lock = None if refresh else load_pack_lock(root)
+        if lock is not None and lock.series != info.series:
+            lock = None
+        packs = ensure_series_packs(
+            info.series,
+            hal_version=cfg.project.hal_version or (lock.hal_driver if lock else None),
+            cmsis_version=cfg.project.cmsis_version or (lock.cmsis_core if lock else None),
+            cmsis_device_version=cfg.project.cmsis_device_version or (lock.cmsis_device if lock else None),
+            refresh=refresh,
+        )
+        lock_path, updated = write_pack_lock(root, packs)
+    except Exception as exc:
+        _fail(str(exc))
+    verb = "Updated" if updated else "Already up to date"
+    console.print(f"[green]{verb}[/green] {lock_path.name} (STM32{packs.series.upper()}):")
     console.print(f"  cmsis-core: {packs.cmsis_core_version}")
     console.print(f"  cmsis-device-{packs.series}: {packs.cmsis_device_version}")
     console.print(f"  stm32{packs.series}xx-hal-driver: {packs.hal_driver_version}")

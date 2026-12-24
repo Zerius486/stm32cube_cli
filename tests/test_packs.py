@@ -48,3 +48,47 @@ def test_download_repo_prefers_highest_cached_tag_offline(tmp_path: Path, monkey
     tag, path = _download_repo(repo, version=None, refresh=False)
     assert tag == "v1.11.7"
     assert path == tmp_path / repo / "v1.11.7"
+
+
+def test_ensure_series_packs_splits_cmsis_device_version(tmp_path: Path, monkeypatch) -> None:
+    calls: list[tuple[str, str | None, bool]] = []
+
+    def _fake_dl(repo: str, version: str | None = None, refresh: bool = False):
+        calls.append((repo, version, refresh))
+        d = tmp_path / repo
+        if repo == "cmsis-core":
+            (d / "Include").mkdir(parents=True, exist_ok=True)
+            (d / "Include" / "core_cm7.h").write_text("// stub", encoding="utf-8")
+        elif repo.startswith("cmsis-device-"):
+            (d / "Include").mkdir(parents=True, exist_ok=True)
+        else:
+            (d / "Inc").mkdir(parents=True, exist_ok=True)
+            (d / "Src").mkdir(parents=True, exist_ok=True)
+        return version or "v1.0.0", d
+
+    monkeypatch.setattr(packs_mod, "_download_repo", _fake_dl)
+    packs = packs_mod.ensure_series_packs(
+        "h7",
+        hal_version="v1.11.7",
+        cmsis_device_version="v1.10.8",
+        cmsis_version="v5.9.0_20250520",
+    )
+    assert calls == [
+        ("cmsis-core", "v5.9.0_20250520", False),
+        ("cmsis-device-h7", "v1.10.8", False),
+        ("stm32h7xx-hal-driver", "v1.11.7", False),
+    ]
+    assert packs.cmsis_device_version == "v1.10.8"
+    assert packs.hal_driver_version == "v1.11.7"
+
+    # Incremental write_pack_lock / load_pack_lock round-trip
+    lock_path, updated1 = packs_mod.write_pack_lock(tmp_path, packs)
+    assert updated1 is True and lock_path == tmp_path / "stm32.lock"
+    _, updated2 = packs_mod.write_pack_lock(tmp_path, packs)
+    assert updated2 is False
+    loaded = packs_mod.load_pack_lock(tmp_path)
+    assert loaded is not None
+    assert loaded.series == "h7"
+    assert loaded.cmsis_core == "v5.9.0_20250520"
+    assert loaded.cmsis_device == "v1.10.8"
+    assert loaded.hal_driver == "v1.11.7"
