@@ -149,3 +149,104 @@ def test_init_requires_clock_and_hse_for_hse_source(tmp_path: Path, monkeypatch)
     assert 'source = "hsi"' in toml_text
     assert "hse_hz =" not in toml_text
     assert "# sysclk_hz = 480000000" in toml_text
+
+
+def test_doctor_reports_broken_tool_and_gdb_fallback(monkeypatch) -> None:
+    import subprocess
+    from stm32cube_cli import doctor as doc_mod
+
+    monkeypatch.setattr(
+        doc_mod.shutil,
+        "which",
+        lambda name: f"/bin/{name}" if name in ("arm-none-eabi-gcc", "arm-none-eabi-gdb", "cmake") else None,
+    )
+
+    def _fake_run(argv, **kw):
+        exe = argv[0]
+        if "arm-none-eabi-gdb" in exe:
+            return subprocess.CompletedProcess(argv, 127, stdout="", stderr="libncurses.so.5: cannot open")
+        if "cmake" in exe:
+            return subprocess.CompletedProcess(argv, 0, stdout="cmake version 3.18.4\n", stderr="")
+        return subprocess.CompletedProcess(argv, 0, stdout="arm-none-eabi-gcc 13.3.1\n", stderr="")
+
+    monkeypatch.setattr(doc_mod.subprocess, "run", _fake_run)
+    checks = {c.name: c for c in doc_mod.check_environment()}
+    assert checks["arm-none-eabi-gcc"].healthy is True
+    assert checks["arm-none-eabi-gdb"].found is True and checks["arm-none-eabi-gdb"].healthy is False
+    assert "exit 127" in checks["arm-none-eabi-gdb"].version
+    assert checks["cmake"].healthy is False and "requires >= 3.22" in checks["cmake"].version
+
+    monkeypatch.setattr(cli_mod, "check_environment", lambda: list(checks.values()))
+    result = runner.invoke(cli_mod.app, ["doctor"])
+    assert result.exit_code == 1
+    assert "BROKEN" in result.output
+
+
+def test_project_context_explicit_dir_does_not_walk_up(tmp_path: Path) -> None:
+    parent_toml = tmp_path / "stm32.toml"
+    parent_toml.write_text('[project]\nname = "parent"\nmcu = "STM32H723VG"\n\n[clock]\nsource = "hsi"\n', encoding="utf-8")
+    child = tmp_path / "child"
+    child.mkdir()
+
+    root, cfg = cli_mod._project_context(child)
+    assert root == child.resolve()
+    assert cfg is None
+
+
+def test_flash_monitor_does_not_leak_flash_port(tmp_path: Path, monkeypatch) -> None:
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    elf = proj / "app.elf"
+    elf.write_bytes(b"ELF")
+    (proj / "stm32.toml").write_text(
+        """
+[project]
+name = "demo"
+mcu = "STM32H723VG"
+
+[clock]
+source = "hsi"
+
+[flash]
+backend = "probe-rs"
+port = "/dev/ttyUSB_ISP"
+
+[monitor]
+port = "/dev/ttyACM_MON"
+baud = 921600
+""",
+        encoding="utf-8",
+    )
+    mon_calls: list[dict[str, object]] = []
+    monkeypatch.setattr(cli_mod, "run_flash", lambda **kw: ("probe-rs", None))
+    monkeypatch.setattr(cli_mod, "run_monitor", lambda **kw: mon_calls.append(kw))
+    result = runner.invoke(cli_mod.app, ["flash", "--dir", str(proj), "--file", str(elf), "-m"])
+    assert result.exit_code == 0
+    assert mon_calls and mon_calls[0]["port"] == "/dev/ttyACM_MON"
+    assert mon_calls[0]["baud"] == 921600
+
+
+def test_format_config_error_typo_suggestion_and_toml_error(tmp_path: Path) -> None:
+    import tomllib
+    from pydantic import ValidationError
+
+    bad_toml = tmp_path / "bad.toml"
+    bad_toml.write_text('[project]\nname = "x"\nmcu = "STM32H723VG"\n\n[clock]\nsource = "hsi"\nsysclkk_hz = 1\n', encoding="utf-8")
+    try:
+        cli_mod.load_config(bad_toml)
+    except ValidationError as exc:
+        msg = cli_mod._format_config_error(exc)
+        assert "clock.sysclkk_hz" in msg
+        assert "did you mean: sysclk_hz?" in msg
+    else:
+        raise AssertionError("Expected ValidationError")
+
+    syntax_err = tmp_path / "syntax.toml"
+    syntax_err.write_text("[project\nname = bad\n", encoding="utf-8")
+    try:
+        cli_mod.load_config(syntax_err)
+    except tomllib.TOMLDecodeError as exc:
+        msg = cli_mod._format_config_error(exc)
+        assert "Invalid stm32.toml syntax" in msg
+    else:
+        raise AssertionError("Expected TOMLDecodeError")

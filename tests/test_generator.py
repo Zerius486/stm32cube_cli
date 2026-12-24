@@ -1050,3 +1050,104 @@ def test_generate_project_pack_lock_precedence(tmp_path: Path, monkeypatch) -> N
     toml.write_text('[project]\nname = "lk"\nmcu = "STM32H723ZG"\n\n[clock]\nsource = "hsi"\n', encoding="utf-8")
     gen_mod.generate_project(proj)
     assert seen[-1] == {"series": "h7", "hal": None, "core": None, "dev": None, "refresh": False}
+
+
+def test_shared_timebase_and_user_tim_irq_merged(tmp_path: Path) -> None:
+    chip = ChipInfo(
+        name="STM32H723VG",
+        family="STM32H7",
+        line="STM32H723/733",
+        core_name="cm7",
+        memory_regions=[
+            MemoryRegion("FLASH", "flash", 0x08000000, 1048576),
+            MemoryRegion("DTCM", "ram", 0x20000000, 131072),
+        ],
+        peripherals={
+            "TIM8": PeripheralInfo(
+                name="TIM8",
+                address=0x40010400,
+                kind="timer",
+                version="v1",
+                block="TIM_ADV",
+                interrupts={"UP": "TIM8_UP_TIM13"},
+                rcc={"bus_clock": "PCLK2", "enable": {"field": "TIM8EN"}},
+            ),
+            "TIM13": PeripheralInfo(
+                name="TIM13",
+                address=0x40001C00,
+                kind="timer",
+                version="v1",
+                block="TIM_GP16",
+                interrupts={"GLOBAL": "TIM8_UP_TIM13"},
+                rcc={"bus_clock": "PCLK1", "enable": {"field": "TIM13EN"}},
+            ),
+        },
+        interrupts={"TIM8_UP_TIM13": 44},
+    )
+    cfg = Stm32Config.model_validate(
+        {
+            "project": {"name": "tb_shared", "mcu": "STM32H723VG"},
+            "clock": {"source": "hsi"},
+            "hal": {"timebase": "TIM13", "timebase_irq_priority": 5},
+            "peripherals": {"tim": {"TIM8": {"period": 999, "irq": True, "irq_priority": 5}}},
+        }
+    )
+    ctx = _build_template_context(
+        config=cfg,
+        chip=chip,
+        clock=solve_clock(chip, cfg.clock),
+        packs=_dummy_packs(tmp_path),
+        cmsis_macro="STM32H723xx",
+        startup_asm=tmp_path / "missing.s",
+        system_c=tmp_path / "system.c",
+        hal_sources=[],
+    )
+    it_c = _jinja_env().get_template("stm32_it.c.j2").render(**ctx)
+    assert it_c.count("void TIM8_UP_TIM13_IRQHandler(void)") == 1
+    assert "HAL_TIM_IRQHandler(&htim13);" in it_c
+    assert "HAL_TIM_IRQHandler(&htim8);" in it_c
+
+
+def test_config_stamp_and_needs_regeneration(tmp_path: Path, monkeypatch) -> None:
+    from stm32cube_cli import generator as gen_mod
+
+    proj = tmp_path / "stamp_proj"
+    proj.mkdir()
+    packs_dir = tmp_path / "packs"
+    packs_dir.mkdir()
+    (packs_dir / "stm32h7xx_hal_conf_template.h").write_text(
+        "#define HAL_MODULE_ENABLED\n#define HSE_VALUE ((uint32_t)25000000)\n#define TICK_INT_PRIORITY 0U\n",
+        encoding="utf-8",
+    )
+    (packs_dir / "stm32h7xx_hal.c").write_text("// stub", encoding="utf-8")
+    startup = packs_dir / "startup_stm32h723xx.s"
+    startup.write_text("", encoding="utf-8")
+    system_c = packs_dir / "system_stm32h7xx.c"
+    system_c.write_text("// stub", encoding="utf-8")
+
+    monkeypatch.setattr(gen_mod, "get_chip_info_safe", lambda _mcu: _make_full_h7_chip())
+    monkeypatch.setattr(gen_mod, "ensure_series_packs", lambda *a, **kw: _dummy_packs(packs_dir))
+    monkeypatch.setattr(gen_mod, "resolve_device_files", lambda _p, _m: ("STM32H723xx", startup, system_c))
+
+    toml = proj / "stm32.toml"
+    toml.write_text('[project]\nname = "st"\nmcu = "STM32H723ZG"\n\n[clock]\nsource = "hsi"\n', encoding="utf-8")
+    assert gen_mod.needs_regeneration(proj) is True
+
+    gen_mod.generate_project(proj)
+    assert (proj / "generated" / gen_mod.STAMP_FILENAME).is_file()
+    assert gen_mod.needs_regeneration(proj) is False
+
+    # Editing stm32.toml triggers regeneration
+    toml.write_text(
+        '[project]\nname = "st2"\nmcu = "STM32H723ZG"\n\n[clock]\nsource = "hsi"\n',
+        encoding="utf-8",
+    )
+    assert gen_mod.needs_regeneration(proj) is True
+
+    gen_mod.generate_project(proj)
+    assert gen_mod.needs_regeneration(proj) is False
+
+    # Editing stm32.lock also triggers regeneration
+    lock = proj / "stm32.lock"
+    lock.write_text(lock.read_text(encoding="utf-8") + "\n# changed\n", encoding="utf-8")
+    assert gen_mod.needs_regeneration(proj) is True

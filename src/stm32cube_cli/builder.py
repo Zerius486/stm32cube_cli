@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from stm32cube_cli.config import load_config
-from stm32cube_cli.generator import generate_project
+from stm32cube_cli.generator import generate_project, needs_regeneration
 
 
 @dataclass(frozen=True)
@@ -50,7 +50,15 @@ def find_elf_artifact(project_root: Path, preset: str = "Debug", explicit_elf: P
         return explicit_elf
 
     bdir = _resolve_preset_binary_dir(project_root, preset)
-    search_dirs = [bdir, project_root / "build" / preset, project_root / "build"]
+    preset_fallback = project_root / "build" / preset
+    search_dirs: list[Path] = [bdir]
+    if preset_fallback != bdir:
+        search_dirs.append(preset_fallback)
+    # Check flat build/ only (never recurse across other presets like Debug vs Release)
+    flat_build = project_root / "build"
+    if flat_build not in search_dirs:
+        search_dirs.append(flat_build)
+
     for directory in search_dirs:
         if directory.is_dir():
             # Exclude CMakeFiles compiler test artifacts
@@ -60,15 +68,8 @@ def find_elf_artifact(project_root: Path, preset: str = "Debug", explicit_elf: P
             if elfs:
                 return elfs[0]
 
-    # Fallback recursive search in build/
-    build_root = project_root / "build"
-    if build_root.is_dir():
-        elfs = sorted(p for p in build_root.rglob("*.elf") if "CMakeFiles" not in p.parts)
-        if elfs:
-            return elfs[0]
-
     raise FileNotFoundError(
-        f"No .elf artifact found in {bdir} or {build_root}. Run `stm32 build` first."
+        f"No .elf artifact found for preset '{preset}' in {bdir}. Run `stm32 build --preset {preset}` first."
     )
 
 
@@ -95,6 +96,7 @@ def run_build(
     clean: bool = False,
     jobs: int | None = None,
     run_gen: bool = False,
+    no_gen: bool = False,
 ) -> BuildResult:
     """Configure (if needed) and build an STM32 CMake project with Ninja."""
     project_root = project_root.resolve()
@@ -102,10 +104,8 @@ def run_build(
     cfg = load_config(toml_path) if toml_path.is_file() else None
     effective_preset = preset or (cfg.build.preset if cfg else "Debug")
 
-    if toml_path.is_file():
-        gen_cmake = project_root / "generated" / "stm32_generated.cmake"
-        if run_gen or not gen_cmake.is_file():
-            generate_project(project_root)
+    if toml_path.is_file() and (run_gen or (not no_gen and needs_regeneration(project_root))):
+        generate_project(project_root)
 
     has_presets = (project_root / "CMakePresets.json").is_file()
     build_dir = _resolve_preset_binary_dir(project_root, effective_preset)

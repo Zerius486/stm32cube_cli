@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import difflib
+import os
+import sys
+import tomllib
 from pathlib import Path
 from typing import Optional
 
 import typer
+from pydantic import BaseModel, ValidationError
 from rich.console import Console
 from rich.markup import escape as rich_escape
 from rich.progress import BarColumn, DownloadColumn, Progress, TextColumn, TransferSpeedColumn
@@ -14,7 +19,29 @@ from rich.table import Table
 from stm32cube_cli import __version__
 from stm32cube_cli.builder import find_elf_artifact, run_build
 from stm32cube_cli.chip_db import get_chip_info, search_chips
-from stm32cube_cli.config import Stm32Config, load_config
+from stm32cube_cli.config import (
+    AdcConfig,
+    BuildConfig,
+    CanConfig,
+    ClockConfig,
+    DmaChannelConfig,
+    FlashConfig,
+    GpioPinConfig,
+    HalConfig,
+    I2cConfig,
+    LinkerConfig,
+    LinkerRegionConfig,
+    LinkerSectionConfig,
+    MonitorConfig,
+    PeripheralDmaConfig,
+    PeripheralsConfig,
+    ProjectConfig,
+    SpiConfig,
+    Stm32Config,
+    TimConfig,
+    UartConfig,
+    load_config,
+)
 from stm32cube_cli.doctor import check_environment
 from stm32cube_cli.flasher import list_probes, run_debug_session, run_erase, run_flash, run_reset
 from stm32cube_cli.generator import check_project, generate_project, init_project
@@ -43,6 +70,79 @@ app.add_typer(pack_app, name="pack")
 app.add_typer(probe_app, name="probe")
 
 
+_CONFIG_MODELS_BY_LOC: dict[str, type[BaseModel]] = {
+    "": Stm32Config,
+    "project": ProjectConfig,
+    "clock": ClockConfig,
+    "hal": HalConfig,
+    "linker": LinkerConfig,
+    "linker.regions.*": LinkerRegionConfig,
+    "linker.sections.*": LinkerSectionConfig,
+    "peripherals": PeripheralsConfig,
+    "peripherals.gpio.*": GpioPinConfig,
+    "peripherals.uart.*": UartConfig,
+    "peripherals.uart.*.dma": PeripheralDmaConfig,
+    "peripherals.uart.*.dma.*": DmaChannelConfig,
+    "peripherals.spi.*": SpiConfig,
+    "peripherals.spi.*.dma": PeripheralDmaConfig,
+    "peripherals.spi.*.dma.*": DmaChannelConfig,
+    "peripherals.i2c.*": I2cConfig,
+    "peripherals.i2c.*.dma": PeripheralDmaConfig,
+    "peripherals.i2c.*.dma.*": DmaChannelConfig,
+    "peripherals.tim.*": TimConfig,
+    "peripherals.can.*": CanConfig,
+    "peripherals.adc.*": AdcConfig,
+    "peripherals.adc.*.dma": DmaChannelConfig,
+    "build": BuildConfig,
+    "flash": FlashConfig,
+    "monitor": MonitorConfig,
+}
+
+
+def _known_fields_for_loc(parent_loc: tuple[object, ...]) -> list[str]:
+    parts = [str(p) for p in parent_loc]
+    exact = ".".join(parts)
+    if exact in _CONFIG_MODELS_BY_LOC:
+        return list(_CONFIG_MODELS_BY_LOC[exact].model_fields.keys())
+    if len(parts) >= 2 and parts[0] == "peripherals":
+        if len(parts) == 3:
+            pat = f"peripherals.{parts[1]}.*"
+        elif len(parts) == 4 and parts[3] == "dma":
+            pat = f"peripherals.{parts[1]}.*.dma"
+        elif len(parts) == 5 and parts[3] == "dma":
+            pat = f"peripherals.{parts[1]}.*.dma.*"
+        else:
+            return []
+        model = _CONFIG_MODELS_BY_LOC.get(pat)
+        return list(model.model_fields.keys()) if model else []
+    if len(parts) == 3 and parts[0] == "linker":
+        pat = f"linker.{parts[1]}.*"
+        model = _CONFIG_MODELS_BY_LOC.get(pat)
+        return list(model.model_fields.keys()) if model else []
+    return []
+
+
+def _format_config_error(exc: Exception) -> str:
+    if isinstance(exc, tomllib.TOMLDecodeError):
+        return f"Invalid stm32.toml syntax: {exc}"
+    if isinstance(exc, ValidationError):
+        lines = ["Invalid stm32.toml configuration:"]
+        for err in exc.errors():
+            loc = tuple(err.get("loc", ()))
+            loc_str = ".".join(str(p) for p in loc) or "<root>"
+            msg = err.get("msg", "validation error")
+            extra_hint = ""
+            if err.get("type") == "extra_forbidden" and loc:
+                bad_key = str(loc[-1])
+                candidates = _known_fields_for_loc(loc[:-1])
+                matches = difflib.get_close_matches(bad_key, candidates, n=2, cutoff=0.6)
+                if matches:
+                    extra_hint = f" (did you mean: {', '.join(matches)}?)"
+            lines.append(f"  - {loc_str}: {msg}{extra_hint}")
+        return "\n".join(lines)
+    return str(exc)
+
+
 def _fail(msg: str, code: int = 1) -> None:
     err_console.print(f"[bold red]Error:[/bold red] {rich_escape(msg)}")
     raise typer.Exit(code=code)
@@ -57,10 +157,20 @@ def _usage_bar(percent: float, width: int = 18) -> str:
 
 
 def _project_context(project_dir: Optional[Path]) -> tuple[Path, Stm32Config | None]:
-    root = project_dir.resolve() if project_dir else find_project_root()
-    toml = find_stm32_toml(root)
-    cfg = load_config(toml) if toml else None
-    return root, cfg
+    if project_dir is not None:
+        root = project_dir.resolve()
+        toml = root / "stm32.toml"
+    else:
+        root = find_project_root()
+        toml = find_stm32_toml(root)
+    if toml and toml.is_file():
+        try:
+            cfg = load_config(toml)
+        except Exception as exc:
+            _fail(_format_config_error(exc))
+            raise AssertionError("unreachable")
+        return root, cfg
+    return root, None
 
 
 @app.callback(invoke_without_command=True)
@@ -84,9 +194,16 @@ def doctor() -> None:
 
     missing_required = False
     for c in checks:
-        status = "[green]OK[/green]" if c.found else ("[red]MISSING[/red]" if c.category == "required" else "[dim]not found[/dim]")
-        if not c.found and c.category == "required":
-            missing_required = True
+        if c.found and not c.healthy:
+            status = "[red]BROKEN[/red]"
+            if c.category == "required":
+                missing_required = True
+        elif c.found:
+            status = "[green]OK[/green]"
+        else:
+            status = "[red]MISSING[/red]" if c.category == "required" else "[dim]not found[/dim]"
+            if c.category == "required":
+                missing_required = True
         info = (
             f"{rich_escape(c.version)}\n[dim]{rich_escape(str(c.path))}[/dim]"
             if c.found
@@ -96,6 +213,22 @@ def doctor() -> None:
 
     console.print(table)
     console.print(f"[dim]Cache directory: {get_cache_dir()}[/dim]")
+    if sys.platform.startswith("linux") and hasattr(os, "geteuid") and os.geteuid() != 0:
+        import grp
+
+        user_gids = {os.getgid(), *os.getgroups()}
+        serial_groups = []
+        for gname in ("dialout", "uucp"):
+            try:
+                serial_groups.append(grp.getgrnam(gname))
+            except KeyError:
+                pass
+        if serial_groups and not any(g.gr_gid in user_gids for g in serial_groups):
+            gnames = "/".join(g.gr_name for g in serial_groups)
+            console.print(
+                f"[yellow]Tip:[/yellow] Current user is not in '{gnames}' group; "
+                f"add with `sudo usermod -aG {serial_groups[0].gr_name} $USER` for serial/UART access."
+            )
     if missing_required:
         raise typer.Exit(code=1)
 
@@ -137,9 +270,10 @@ def init(
 def _run_gen(project_dir: Optional[Path], refresh_packs: bool) -> None:
     root = (project_dir or find_project_root()).resolve()
     try:
-        res = generate_project(root, refresh_packs=refresh_packs)
+        with console.status("Generating BSP and resolving packs..."):
+            res = generate_project(root, refresh_packs=refresh_packs)
     except Exception as exc:
-        _fail(str(exc))
+        _fail(_format_config_error(exc))
 
     clk = res.clock
     console.print(
@@ -173,7 +307,7 @@ def check(
     try:
         res = check_project(root)
     except Exception as exc:
-        _fail(str(exc))
+        _fail(_format_config_error(exc))
 
     clk = res.clock
     console.print(f"[green]Check passed[/green] for [bold]{res.chip.name}[/bold]")
@@ -272,7 +406,8 @@ def build(
     preset: Optional[str] = typer.Option(None, "--preset", "-p", help="CMake preset (e.g. Debug, Release)."),
     release: bool = typer.Option(False, "--release", "-r", help="Shorthand for `--preset Release`."),
     clean: bool = typer.Option(False, "--clean", "-c", help="Remove build preset directory before configuring."),
-    gen_first: bool = typer.Option(False, "--gen", "-g", help="Run `stm32 gen` before building."),
+    gen_first: bool = typer.Option(False, "--gen", "-g", help="Force running `stm32 gen` before building."),
+    no_gen: bool = typer.Option(False, "--no-gen", help="Skip automatic regeneration check before building."),
     jobs: Optional[int] = typer.Option(None, "--jobs", "-j", help="Parallel build jobs."),
     project_dir: Optional[Path] = typer.Option(None, "--dir", "-C", help="Project directory."),
 ) -> None:
@@ -280,9 +415,9 @@ def build(
     root = (project_dir or find_project_root()).resolve()
     chosen_preset = "Release" if release else preset
     try:
-        res = run_build(root, preset=chosen_preset, clean=clean, jobs=jobs, run_gen=gen_first)
+        res = run_build(root, preset=chosen_preset, clean=clean, jobs=jobs, run_gen=gen_first, no_gen=no_gen)
     except Exception as exc:
-        _fail(str(exc))
+        _fail(_format_config_error(exc))
 
     console.print(f"[green]Build succeeded[/green] ({res.preset}): {res.elf_path}")
     if res.bin_path:
@@ -361,6 +496,9 @@ def flash(
     speed_khz: Optional[int] = typer.Option(None, "--speed", help="SWD clock in kHz."),
     address: Optional[str] = typer.Option(None, "--address", help="Flash start address (hex or int)."),
     verify: bool = typer.Option(False, "--verify", "-v", help="Verify flash after writing."),
+    connect_under_reset: bool = typer.Option(
+        False, "--connect-under-reset", help="Assert reset while attaching SWD probe (probe-rs/pyocd/openocd)."
+    ),
     port: Optional[str] = typer.Option(None, "--port", help="Serial port for UART ISP (`-b uart`)."),
     baud: Optional[int] = typer.Option(None, "--baud", help="UART ISP baud rate."),
     dtr_rts_reset: bool = typer.Option(False, "--dtr-rts", help="Toggle DTR/RTS to enter UART bootloader."),
@@ -432,6 +570,7 @@ def flash(
                 speed_khz=eff_speed,
                 address=eff_addr,
                 verify=verify,
+                connect_under_reset=connect_under_reset,
                 port=eff_port,
                 baud=eff_baud,
             )
@@ -440,7 +579,7 @@ def flash(
         _fail(str(exc))
 
     if monitor_after:
-        mon_port = eff_port or (cfg.monitor.port if cfg else "auto")
+        mon_port = port or (cfg.monitor.port if cfg else "auto")
         mon_baud = cfg.monitor.baud if cfg else 115200
         mon_ts = cfg.monitor.timestamp if cfg else False
         try:
@@ -551,7 +690,8 @@ def chip_info(
 ) -> None:
     """Display chip core, memory regions, and peripheral summary."""
     try:
-        info = get_chip_info(mcu, refresh=refresh)
+        with console.status(f"Fetching chip metadata for {mcu}..."):
+            info = get_chip_info(mcu, refresh=refresh)
     except Exception as exc:
         _fail(str(exc))
 
@@ -599,7 +739,8 @@ def chip_search(
 ) -> None:
     """Search supported STM32 chip IDs."""
     try:
-        matches = search_chips(query, refresh=refresh)
+        with console.status(f"Searching chips for '{query}'..."):
+            matches = search_chips(query, refresh=refresh)
     except Exception as exc:
         _fail(str(exc))
 
@@ -640,13 +781,14 @@ def pack_fetch(
 ) -> None:
     """Download and cache modular CMSIS + HAL packs for a series."""
     try:
-        packs = ensure_series_packs(
-            series.lower(),
-            hal_version=hal_version,
-            cmsis_version=cmsis_version,
-            cmsis_device_version=cmsis_device_version,
-            refresh=refresh,
-        )
+        with console.status(f"Fetching ST packs for STM32{series.upper()}..."):
+            packs = ensure_series_packs(
+                series.lower(),
+                hal_version=hal_version,
+                cmsis_version=cmsis_version,
+                cmsis_device_version=cmsis_device_version,
+                refresh=refresh,
+            )
     except Exception as exc:
         _fail(str(exc))
     console.print(f"[green]Cached packs for STM32{packs.series.upper()}[/green]:")
@@ -671,16 +813,17 @@ def pack_lock(
         lock = None if refresh else load_pack_lock(root)
         if lock is not None and lock.series != info.series:
             lock = None
-        packs = ensure_series_packs(
-            info.series,
-            hal_version=cfg.project.hal_version or (lock.hal_driver if lock else None),
-            cmsis_version=cfg.project.cmsis_version or (lock.cmsis_core if lock else None),
-            cmsis_device_version=cfg.project.cmsis_device_version or (lock.cmsis_device if lock else None),
-            refresh=refresh,
-        )
+        with console.status(f"Resolving pack lock for STM32{info.series.upper()}..."):
+            packs = ensure_series_packs(
+                info.series,
+                hal_version=cfg.project.hal_version or (lock.hal_driver if lock else None),
+                cmsis_version=cfg.project.cmsis_version or (lock.cmsis_core if lock else None),
+                cmsis_device_version=cfg.project.cmsis_device_version or (lock.cmsis_device if lock else None),
+                refresh=refresh,
+            )
         lock_path, updated = write_pack_lock(root, packs)
     except Exception as exc:
-        _fail(str(exc))
+        _fail(_format_config_error(exc))
     verb = "Updated" if updated else "Already up to date"
     console.print(f"[green]{verb}[/green] {lock_path.name} (STM32{packs.series.upper()}):")
     console.print(f"  cmsis-core: {packs.cmsis_core_version}")

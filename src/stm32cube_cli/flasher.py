@@ -80,6 +80,7 @@ def build_flash_argv(
     speed_khz: int = 4000,
     address: int = 0x08000000,
     verify: bool = False,
+    connect_under_reset: bool = False,
 ) -> list[str]:
     """Construct subprocess argv for external flasher backends (probe-rs, openocd, pyocd, dfu)."""
     b = backend.lower()
@@ -87,6 +88,8 @@ def build_flash_argv(
         if not mcu:
             raise ValueError("`--chip <MCU>` (or stm32.toml) is required for probe-rs")
         cmd = ["probe-rs", "download", "--chip", mcu, "--speed", str(speed_khz)]
+        if connect_under_reset:
+            cmd.append("--connect-under-reset")
         if verify:
             cmd.append("--verify")
         if artifact.suffix.lower() == ".bin":
@@ -96,6 +99,8 @@ def build_flash_argv(
 
     if b == "pyocd":
         cmd = ["pyocd", "flash", "-f", f"{speed_khz}k"]
+        if connect_under_reset:
+            cmd.extend(["-M", "under-reset"])
         if mcu:
             cmd.extend(["-t", mcu.lower()])
         if artifact.suffix.lower() == ".bin":
@@ -109,10 +114,14 @@ def build_flash_argv(
         prog_path = artifact.as_posix()
         verify_kw = " verify" if verify else ""
         if artifact.suffix.lower() == ".bin":
-            prog_cmd = f"program {prog_path} 0x{address:08X}{verify_kw} reset exit"
+            prog_cmd = f'program "{prog_path}" 0x{address:08X}{verify_kw} reset exit'
         else:
-            prog_cmd = f"program {prog_path}{verify_kw} reset exit"
-        return ["openocd", "-f", iface, "-f", target, "-c", prog_cmd]
+            prog_cmd = f'program "{prog_path}"{verify_kw} reset exit'
+        cmd = ["openocd", "-f", iface, "-f", target]
+        if connect_under_reset:
+            cmd.extend(["-c", "reset_config srst_only srst_nogate connect_assert_srst"])
+        cmd.extend(["-c", prog_cmd])
+        return cmd
 
     if b == "dfu":
         bin_file = ensure_bin_from_elf(artifact) if artifact.suffix.lower() == ".elf" else artifact
@@ -177,6 +186,7 @@ def run_flash(
     speed_khz: int = 4000,
     address: int = 0x08000000,
     verify: bool = False,
+    connect_under_reset: bool = False,
     port: str | None = None,
     baud: int = 115200,
     dtr_rts_reset: bool = False,
@@ -208,6 +218,7 @@ def run_flash(
         speed_khz=speed_khz,
         address=address,
         verify=verify,
+        connect_under_reset=connect_under_reset,
     )
     proc = subprocess.run(argv, check=False)
     if proc.returncode != 0:
@@ -216,7 +227,11 @@ def run_flash(
     if resolved == "probe-rs":
         # probe-rs download does not always reset the core automatically
         reset_argv = build_reset_argv("probe-rs", mcu=mcu, probe=probe)
-        subprocess.run(reset_argv, check=False)
+        reset_proc = subprocess.run(reset_argv, check=False)
+        if reset_proc.returncode != 0:
+            raise RuntimeError(
+                f"probe-rs reset failed after flashing (exit {reset_proc.returncode}): {' '.join(reset_argv)}"
+            )
 
     return resolved, None
 
@@ -284,6 +299,21 @@ def _wait_for_tcp_port(
     return False
 
 
+def _find_gdb() -> str | None:
+    """Return a working GDB executable, preferring arm-none-eabi-gdb over gdb-multiarch."""
+    for candidate in ("arm-none-eabi-gdb", "gdb-multiarch"):
+        path = shutil.which(candidate)
+        if not path:
+            continue
+        try:
+            proc = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=5, check=False)
+            if proc.returncode == 0:
+                return path
+        except Exception:
+            continue
+    return None
+
+
 def run_debug_session(
     elf_path: Path,
     backend: str = "auto",
@@ -313,9 +343,12 @@ def run_debug_session(
         subprocess.run(srv_cmd, check=False)
         return
 
-    gdb = shutil.which("arm-none-eabi-gdb")
+    gdb = _find_gdb()
     if not gdb:
-        raise RuntimeError("arm-none-eabi-gdb not found on PATH (pass --no-gdb to launch server only)")
+        raise RuntimeError(
+            "No working arm-none-eabi-gdb or gdb-multiarch found on PATH "
+            "(pass --no-gdb to launch server only)"
+        )
 
     server = subprocess.Popen(srv_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
     try:

@@ -46,7 +46,7 @@ def test_flasher_argv_builders(tmp_path: Path) -> None:
         "-f",
         "target/stm32f4x.cfg",
         "-c",
-        f"program {elf.as_posix()} verify reset exit",
+        f'program "{elf.as_posix()}" verify reset exit',
     ]
     assert build_flash_argv("pyocd", elf, mcu="STM32G431CB", speed_khz=2000) == [
         "pyocd",
@@ -168,3 +168,58 @@ def test_resolve_memory_regions_nested_ld_and_no_fake_fallback(tmp_path: Path, m
     sa_mod.analyze_elf_size(nested, elf, top_n=5)
     nm_calls = [c for c in calls if "nm" in c[0]]
     assert len(nm_calls) == 1 and "-C" in nm_calls[0]
+
+
+def test_flasher_spaces_connect_under_reset_and_probe_rs_reset_failure(tmp_path: Path, monkeypatch) -> None:
+    import subprocess
+    from stm32cube_cli import flasher as fl_mod
+
+    spaced_dir = tmp_path / "my board"
+    spaced_dir.mkdir()
+    elf = spaced_dir / "fw app.elf"
+    elf.write_bytes(b"ELF")
+
+    # OpenOCD quotes paths with spaces and passes connect_assert_srst
+    o_argv = build_flash_argv("openocd", elf, mcu="STM32H723VG", connect_under_reset=True)
+    assert "-c" in o_argv and "reset_config srst_only srst_nogate connect_assert_srst" in o_argv
+    assert f'program "{elf.as_posix()}" reset exit' in o_argv
+
+    # probe-rs & pyocd connect-under-reset flags
+    assert "--connect-under-reset" in build_flash_argv("probe-rs", elf, mcu="STM32H723VG", connect_under_reset=True)
+    py_argv = build_flash_argv("pyocd", elf, mcu="STM32H723VG", connect_under_reset=True)
+    assert "-M" in py_argv and "under-reset" in py_argv
+
+    # probe-rs reset failure raises RuntimeError
+    def _fake_run(argv, **kw):
+        if argv[0] == "probe-rs" and argv[1] == "reset":
+            return subprocess.CompletedProcess(argv, 1)
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(fl_mod.subprocess, "run", _fake_run)
+    with pytest.raises(RuntimeError, match="probe-rs reset failed"):
+        fl_mod.run_flash(elf, backend="probe-rs", mcu="STM32H723VG")
+
+    # _find_gdb falls back to gdb-multiarch when arm-none-eabi-gdb is broken
+    monkeypatch.setattr(
+        fl_mod.shutil,
+        "which",
+        lambda name: f"/bin/{name}" if name in ("arm-none-eabi-gdb", "gdb-multiarch") else None,
+    )
+    monkeypatch.setattr(
+        fl_mod.subprocess,
+        "run",
+        lambda argv, **kw: subprocess.CompletedProcess(argv, 127 if "arm-none-eabi-gdb" in argv[0] else 0),
+    )
+    assert fl_mod._find_gdb() == "/bin/gdb-multiarch"
+
+
+def test_find_elf_artifact_isolated_per_preset(tmp_path: Path) -> None:
+    from stm32cube_cli.builder import find_elf_artifact
+
+    dbg_dir = tmp_path / "build" / "Debug"
+    dbg_dir.mkdir(parents=True)
+    (dbg_dir / "app.elf").write_bytes(b"DBG")
+
+    assert find_elf_artifact(tmp_path, preset="Debug") == dbg_dir / "app.elf"
+    with pytest.raises(FileNotFoundError, match="Release"):
+        find_elf_artifact(tmp_path, preset="Release")

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 import re
 from dataclasses import dataclass, field
@@ -9,6 +10,8 @@ from pathlib import Path
 from typing import Any
 
 from jinja2 import Environment, PackageLoader
+
+from stm32cube_cli import __version__
 
 from stm32cube_cli.chip_db import (
     ChipInfo,
@@ -34,6 +37,33 @@ _HAL_MODULE_DEFINE_RE = re.compile(
     r"^(\s*)(?:/\*\s*)?#define\s+(HAL_[A-Z0-9_]+_MODULE_ENABLED)\b.*$"
 )
 CAN_BAUD_TOLERANCE = 0.01
+STAMP_FILENAME = ".stm32_stamp"
+
+
+def compute_config_stamp(project_root: Path) -> str:
+    """Compute a deterministic hash of stm32.toml, optional stm32.lock, and CLI version."""
+    hasher = hashlib.sha256()
+    toml_path = project_root / "stm32.toml"
+    lock_path = project_root / "stm32.lock"
+    if toml_path.is_file():
+        hasher.update(toml_path.read_bytes())
+    hasher.update(b"\0")
+    if lock_path.is_file():
+        hasher.update(lock_path.read_bytes())
+    hasher.update(b"\0")
+    hasher.update(__version__.encode("utf-8"))
+    return hasher.hexdigest()
+
+
+def needs_regeneration(project_root: Path) -> bool:
+    """Return True if generated/ is missing or stm32.toml / stm32.lock / CLI version changed."""
+    gen_dir = project_root / "generated"
+    if not (gen_dir / "stm32_generated.cmake").is_file():
+        return True
+    stamp_path = gen_dir / STAMP_FILENAME
+    if not stamp_path.is_file():
+        return True
+    return stamp_path.read_text(encoding="utf-8").strip() != compute_config_stamp(project_root)
 
 
 @dataclass(frozen=True)
@@ -573,6 +603,8 @@ def generate_project(
             stale_conf.unlink()
             removed.append(stale_conf)
 
+    (gen_dir / STAMP_FILENAME).write_text(compute_config_stamp(project_root) + "\n", encoding="utf-8")
+
     return GenerateResult(
         output_dir=gen_dir,
         files_written=written,
@@ -798,6 +830,7 @@ def _build_template_context(
         )
         timebase_instance = tb_periph.name
         timebase_handle = f"h{tb_periph.name.lower()}"
+        _add_irq(timebase_irq, f"HAL_TIM_IRQHandler(&{timebase_handle})")
         timebase_rcc_enable = _rcc_enable_macro(tb_periph, series)
         tb_bus = str(tb_periph.rcc.get("bus_clock", "PCLK1")).upper()
         timebase_apb = 2 if "PCLK2" in tb_bus else 1

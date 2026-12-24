@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import os
 import sys
 import time
@@ -40,6 +41,10 @@ def _poll_stdin_byte() -> bytes | None:
 
         if msvcrt.kbhit():
             ch = msvcrt.getch()
+            # Filter extended key scan-code prefixes (arrow/function keys) so they do not leak to UART TX
+            if ch in (b"\x00", b"\xe0"):
+                msvcrt.getch()
+                return None
             return b"\r" if ch == b"\r" else ch
         return None
 
@@ -63,6 +68,7 @@ def run_monitor(
     on_status=None,
 ) -> None:
     """Stream serial RX to stdout and forward interactive TX until Ctrl+C / Ctrl+]."""
+    is_auto = not port or port.lower() == "auto"
     resolved_port = detect_serial_port(port)
     if on_status:
         on_status(f"Monitoring {resolved_port} @ {baud} baud (Ctrl+C or Ctrl+] to exit)")
@@ -78,9 +84,24 @@ def run_monitor(
 
     try:
         at_line_start = True
+        disconnected = False
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         while True:
             try:
+                if disconnected and is_auto:
+                    try:
+                        resolved_port = detect_serial_port("auto")
+                    except RuntimeError:
+                        time.sleep(0.5)
+                        continue
+
                 with serial.Serial(resolved_port, baudrate=baud, timeout=0.05) as ser:
+                    if disconnected:
+                        disconnected = False
+                        decoder.reset()
+                        at_line_start = True
+                        if on_status:
+                            on_status(f"Reconnected to {resolved_port} @ {baud} baud")
                     while True:
                         data = ser.read(ser.in_waiting or 1)
                         if data:
@@ -92,7 +113,7 @@ def run_monitor(
                                 else:
                                     sys.stdout.write(formatted + "\n")
                             else:
-                                text = data.decode("utf-8", errors="replace")
+                                text = decoder.decode(data, final=False)
                                 if timestamp:
                                     for ch in text:
                                         if at_line_start and ch not in ("\r", "\n"):
@@ -115,8 +136,10 @@ def run_monitor(
             except serial.SerialException as exc:
                 if not reconnect:
                     raise RuntimeError(f"Serial error on {resolved_port}: {exc}") from exc
-                if on_status:
-                    on_status(f"Port {resolved_port} disconnected, waiting to reconnect...")
+                if not disconnected:
+                    disconnected = True
+                    if on_status:
+                        on_status(f"Port {resolved_port} disconnected, waiting to reconnect...")
                 time.sleep(0.5)
     except KeyboardInterrupt:
         return
