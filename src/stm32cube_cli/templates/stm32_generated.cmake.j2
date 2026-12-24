@@ -27,6 +27,11 @@ add_library(stm32_bsp OBJECT
     ${STM32_HAL_SOURCES}
 )
 
+set_target_properties(stm32_bsp PROPERTIES
+    C_STANDARD {{ c_standard }}
+    C_STANDARD_REQUIRED ON
+)
+
 target_include_directories(stm32_bsp PUBLIC
     "${CMAKE_CURRENT_LIST_DIR}"
 {% for inc in include_dirs %}
@@ -66,6 +71,9 @@ function(stm32_configure_target TARGET_NAME)
         -ffunction-sections
         $<$<CONFIG:Debug>:-O0 -g3>
         $<$<CONFIG:Release>:-O2 -g0>
+{% if cpp %}
+        $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions -fno-rtti -fno-threadsafe-statics>
+{% endif %}
 {% for f in extra_cflags %}
         {{ f }}
 {% endfor %}
@@ -74,7 +82,7 @@ function(stm32_configure_target TARGET_NAME)
         ${STM32_TARGET_FLAGS}
         -T "${STM32_GENERATED_DIR}/linker.ld"
         --specs=nano.specs
-        -Wl,-Map=${CMAKE_BINARY_DIR}/${TARGET_NAME}.map
+        -Wl,-Map=${CMAKE_BINARY_DIR}/{{ project_name }}.map
         -Wl,--gc-sections
         -Wl,--print-memory-usage
 {% if use_printf_float %}
@@ -82,12 +90,19 @@ function(stm32_configure_target TARGET_NAME)
 {% endif %}
     )
     set_target_properties(${TARGET_NAME} PROPERTIES
+        OUTPUT_NAME "{{ project_name }}"
         SUFFIX ".elf"
+        C_STANDARD {{ c_standard }}
+        C_STANDARD_REQUIRED ON
+{% if cpp %}
+        CXX_STANDARD {{ cxx_standard }}
+        CXX_STANDARD_REQUIRED ON
+{% endif %}
         LINK_DEPENDS "${STM32_GENERATED_DIR}/linker.ld"
     )
     add_custom_command(TARGET ${TARGET_NAME} POST_BUILD
-        COMMAND ${CMAKE_OBJCOPY} -O binary $<TARGET_FILE:${TARGET_NAME}> ${CMAKE_BINARY_DIR}/${TARGET_NAME}.bin
-        COMMAND ${CMAKE_OBJCOPY} -O ihex $<TARGET_FILE:${TARGET_NAME}> ${CMAKE_BINARY_DIR}/${TARGET_NAME}.hex
-        COMMENT "Generating ${TARGET_NAME}.bin and ${TARGET_NAME}.hex"
+        COMMAND ${CMAKE_OBJCOPY} -O binary $<TARGET_FILE:${TARGET_NAME}> ${CMAKE_BINARY_DIR}/$<TARGET_FILE_BASE_NAME:${TARGET_NAME}>.bin
+        COMMAND ${CMAKE_OBJCOPY} -O ihex $<TARGET_FILE:${TARGET_NAME}> ${CMAKE_BINARY_DIR}/$<TARGET_FILE_BASE_NAME:${TARGET_NAME}>.hex
+        COMMENT "Generating $<TARGET_FILE_BASE_NAME:${TARGET_NAME}>.bin and $<TARGET_FILE_BASE_NAME:${TARGET_NAME}>.hex"
     )
 endfunction()

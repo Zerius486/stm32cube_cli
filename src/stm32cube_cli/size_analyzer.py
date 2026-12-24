@@ -149,16 +149,17 @@ def _resolve_memory_regions(project_root: Path) -> list[MemoryRegion]:
         except Exception:
             pass
 
-    for candidate in [generated_ld, *sorted(project_root.glob("*.ld"))]:
+    nested_lds = sorted(
+        p for p in project_root.rglob("*.ld")
+        if "build" not in p.relative_to(project_root).parts and p != generated_ld
+    )
+    for candidate in [generated_ld, *nested_lds]:
         if candidate.is_file():
             regs = parse_ld_memory_regions(candidate)
             if regs:
                 return regs
 
-    return [
-        MemoryRegion(name="FLASH", kind="flash", address=0x08000000, size=1024 * 1024),
-        MemoryRegion(name="RAM", kind="ram", address=0x20000000, size=512 * 1024),
-    ]
+    return []
 
 
 def analyze_elf_size(
@@ -215,7 +216,7 @@ def analyze_elf_size(
     nm_bin = shutil.which("arm-none-eabi-nm")
     if top_n > 0 and nm_bin:
         nm_proc = subprocess.run(
-            [nm_bin, "--size-sort", "--radix=d", "-S", str(elf_path)],
+            [nm_bin, "-C", "--size-sort", "--radix=d", "-S", str(elf_path)],
             capture_output=True,
             text=True,
             check=False,

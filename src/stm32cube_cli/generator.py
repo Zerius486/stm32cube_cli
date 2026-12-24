@@ -426,6 +426,7 @@ def init_project(
         "mcu": chip.name,
         "c_standard": "11",
         "cpp": cpp,
+        "cxx_standard": "17",
         "clock_source": src,
         "hse_hz": hse_hz,
         "sysclk_hz": sysclk_hz,
@@ -438,6 +439,7 @@ def init_project(
         ("init_CMakePresets.json.j2", target_dir / "CMakePresets.json"),
         ("init_toolchain.cmake.j2", target_dir / "cmake" / "gcc-arm-none-eabi.cmake"),
         ("init_clangd.j2", target_dir / ".clangd"),
+        ("init_gitignore.j2", target_dir / ".gitignore"),
         ("init_main.c.j2", target_dir / "src" / ("main.cpp" if cpp else "main.c")),
     ]
 
@@ -1259,6 +1261,10 @@ def _build_template_context(
     nvic_summary.sort(key=lambda item: (item[0], item[1], item[2]))
 
     return {
+        "project_name": config.project.name,
+        "c_standard": config.project.c_standard,
+        "cpp": config.project.cpp,
+        "cxx_standard": config.project.cxx_standard,
         "chip": chip,
         "series": series,
         "clock": clock,

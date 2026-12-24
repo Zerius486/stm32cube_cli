@@ -153,6 +153,8 @@ def render_stm32_toml(cfg: Stm32Config) -> str:
     lines.append(f"mcu = {_toml_str(cfg.project.mcu)}")
     lines.append(f"c_standard = {_toml_str(cfg.project.c_standard)}")
     lines.append(f"cpp = {'true' if cfg.project.cpp else 'false'}")
+    if cfg.project.cpp and cfg.project.cxx_standard != "17":
+        lines.append(f"cxx_standard = {_toml_str(cfg.project.cxx_standard)}")
     lines.append("")
 
     lines.append("[clock]")

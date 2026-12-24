@@ -128,3 +128,43 @@ def test_wait_for_tcp_port_ready_and_early_exit() -> None:
 
     with pytest.raises(RuntimeError, match="probe open failed"):
         _wait_for_tcp_port("127.0.0.1", 1, timeout_s=1.0, proc=_DeadProc())  # type: ignore[arg-type]
+
+
+def test_resolve_memory_regions_nested_ld_and_no_fake_fallback(tmp_path: Path, monkeypatch) -> None:
+    import subprocess
+    from stm32cube_cli import size_analyzer as sa_mod
+
+    # Empty project does NOT fabricate 1MB FLASH / 512KB RAM
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    assert sa_mod._resolve_memory_regions(empty) == []
+
+    # Nested linker script outside build/ is discovered; build/*.ld is ignored
+    nested = tmp_path / "nested"
+    (nested / "build" / "Debug").mkdir(parents=True)
+    (nested / "linker").mkdir(parents=True)
+    (nested / "build" / "Debug" / "ignored.ld").write_text(
+        "MEMORY {\n  FLASH (rx) : ORIGIN = 0x08000000, LENGTH = 256K\n}\n",
+        encoding="utf-8",
+    )
+    (nested / "linker" / "app.ld").write_text(
+        "MEMORY {\n  FLASH (rx) : ORIGIN = 0x08000000, LENGTH = 512K\n  RAM (xrw) : ORIGIN = 0x20000000, LENGTH = 128K\n}\n",
+        encoding="utf-8",
+    )
+    regs = sa_mod._resolve_memory_regions(nested)
+    assert [(r.name, r.size) for r in regs] == [("FLASH", 512 * 1024), ("RAM", 128 * 1024)]
+
+    # Verify nm is invoked with -C for C++ demangling
+    calls: list[list[str]] = []
+
+    def _fake_run(argv, **kw):
+        calls.append(list(argv))
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    elf = nested / "app.elf"
+    elf.write_bytes(b"ELF")
+    monkeypatch.setattr(sa_mod.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(sa_mod.subprocess, "run", _fake_run)
+    sa_mod.analyze_elf_size(nested, elf, top_n=5)
+    nm_calls = [c for c in calls if "nm" in c[0]]
+    assert len(nm_calls) == 1 and "-C" in nm_calls[0]

@@ -917,3 +917,54 @@ def test_hsi_without_hse_hz_and_sysclk_error_warning(tmp_path: Path) -> None:
         hal_sources=[],
     )
     assert any("deviates from target" in w for w in ctx_err["warnings"])
+
+
+def test_project_fields_cpp_flags_and_gitignore(tmp_path: Path, monkeypatch) -> None:
+    from stm32cube_cli import generator as gen_mod
+
+    chip = _make_full_h7_chip()
+    monkeypatch.setattr(gen_mod, "get_chip_info_safe", lambda _mcu: chip)
+
+    proj = tmp_path / "cpp_proj"
+    written = gen_mod.init_project(proj, name="my_app", mcu="STM32H723ZG", clock_source="hsi", cpp=True)
+    assert (proj / ".gitignore") in written
+    gitignore = (proj / ".gitignore").read_text(encoding="utf-8")
+    assert "build/" in gitignore
+    assert "generated/" in gitignore
+    assert "compile_commands.json" in gitignore
+
+    cmake_root = (proj / "CMakeLists.txt").read_text(encoding="utf-8")
+    assert "set(CMAKE_CXX_STANDARD 17)" in cmake_root
+    assert "set(CMAKE_CXX_STANDARD_REQUIRED ON)" in cmake_root
+
+    cfg = Stm32Config.model_validate(
+        {
+            "project": {
+                "name": "renamed_fw",
+                "mcu": "STM32H723ZG",
+                "c_standard": "17",
+                "cpp": True,
+                "cxx_standard": "20",
+            },
+            "clock": {"source": "hsi"},
+        }
+    )
+    ctx = _build_template_context(
+        config=cfg,
+        chip=chip,
+        clock=solve_clock(chip, cfg.clock),
+        packs=_dummy_packs(tmp_path),
+        cmsis_macro="STM32H723xx",
+        startup_asm=tmp_path / "missing.s",
+        system_c=tmp_path / "system.c",
+        hal_sources=[],
+    )
+    gen_cmake = _jinja_env().get_template("stm32_generated.cmake.j2").render(**ctx)
+    assert 'OUTPUT_NAME "renamed_fw"' in gen_cmake
+    assert "C_STANDARD 17" in gen_cmake
+    assert "CXX_STANDARD 20" in gen_cmake
+    assert "CXX_STANDARD_REQUIRED ON" in gen_cmake
+    assert "$<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions -fno-rtti -fno-threadsafe-statics>" in gen_cmake
+    assert "-Wl,-Map=${CMAKE_BINARY_DIR}/renamed_fw.map" in gen_cmake
+    assert "$<TARGET_FILE_BASE_NAME:${TARGET_NAME}>.bin" in gen_cmake
+    assert "$<TARGET_FILE_BASE_NAME:${TARGET_NAME}>.hex" in gen_cmake

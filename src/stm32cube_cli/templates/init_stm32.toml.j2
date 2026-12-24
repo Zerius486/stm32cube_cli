@@ -1,8 +1,11 @@
 [project]
 name = "{{ name }}"
 mcu = "{{ mcu }}"
-c_standard = "11"
+c_standard = "{{ c_standard }}"
 cpp = {{ "true" if cpp else "false" }}
+{% if cpp %}
+cxx_standard = "{{ cxx_standard }}"
+{% endif %}
 
 [clock]
 source = "{{ clock_source }}"

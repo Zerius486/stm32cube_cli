@@ -31,6 +31,7 @@ class ProjectConfig(_StrictModel):
     mcu: str = Field(min_length=5)
     c_standard: str = "11"
     cpp: bool = False
+    cxx_standard: str = "17"
     hal_version: str | None = None
     cmsis_version: str | None = None
     extra_hal_modules: list[str] = Field(default_factory=list)

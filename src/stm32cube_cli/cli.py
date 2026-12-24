@@ -323,11 +323,14 @@ def size(
             r.kind.upper(),
             f"0x{r.origin:08X}",
             f"{r.used_bytes:,} B",
-            f"{r.total_bytes:,} B",
-            f"{r.free_bytes:,} B",
-            _usage_bar(r.percent),
+            f"{r.total_bytes:,} B" if r.total_bytes > 0 else "N/A",
+            f"{r.free_bytes:,} B" if r.total_bytes > 0 else "N/A",
+            _usage_bar(r.percent) if r.total_bytes > 0 else "[dim]N/A[/dim]",
         )
-    console.print(mem_table)
+    if report.regions:
+        console.print(mem_table)
+    else:
+        console.print("[yellow]Warning:[/yellow] No linker script or stm32.toml found; skipping memory region table.")
 
     if report.top_symbols:
         sym_table = Table(title=f"Top {len(report.top_symbols)} Symbols")
