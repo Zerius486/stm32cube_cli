@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "stm32cube_cli"
-version = "0.5.0"
+version = "1.0.0"
 description = "Zero-Cube cross-platform STM32 CLI for chip metadata, modular ST HAL/CMSIS packs, declarative BSP codegen, CMake/Ninja build, size analysis, multi-probe flashing, and serial monitoring"
 readme = "README.md"
 license = "LicenseRef-MITNC-1.0"
@@ -14,7 +14,7 @@ authors = [
 ]
 keywords = ["stm32", "embedded", "arm-none-eabi", "cmake", "cli", "hal", "cubemx-alternative"]
 classifiers = [
-    "Development Status :: 4 - Beta",
+    "Development Status :: 5 - Production/Stable",
     "Environment :: Console",
     "Intended Audience :: Developers",
     "Operating System :: OS Independent",
