@@ -10,7 +10,7 @@
 
 ## 核心特性
 
-- **彻底脱离 Cube 套件**：无需安装庞大的 STM32CubeMX / STM32CubeCLT，通过模块化方式直接按需缓存 ST 官方仓库（`cmsis-core`、`cmsis-device-<series>`、`stm32<series>xx-hal-driver`）。
+- **彻底脱离 Cube 套件**：无需安装庞大的 STM32CubeMX / STM32CubeCLT，通过模块化方式直接按需缓存 ST 官方仓库（`cmsis-core`、`cmsis-device-<series>`、`stm32<series>xx-hal-driver`），并通过 `stm32.lock` 锁定精确版本实现可复现构建。
 - **芯片元数据驱动校验**：基于 [`embassy-rs/stm32-data-generated`](https://github.com/embassy-rs/stm32-data-generated) 芯片 JSON 自动验证引脚复用（AF）、引脚冲突、DMA Stream/DMAMUX 合法性，支持离线缓存运行。
 - **生成与业务物理隔离**：`stm32 gen` 仅输出到 `generated/`（裁剪后的 `hal_conf.h`、`linker.ld`、时钟树、外设/DMA 初始化、`hal_timebase_tim.c`、`stm32_generated.cmake`），永远不覆写 `src/`，告别 `USER CODE BEGIN/END`。
 - **声明式进阶能力**：内置 H7/F4/G4/F1 自动 PLL 求解、DMA/DMAMUX 自动分配与冲突检查、FreeRTOS 专用硬件定时器 HAL 时基（如 `TIM6`）、以及自定义链接段（如 H7 `RAM_D2` + `.dma_buffer`）。
@@ -83,21 +83,18 @@ stm32 doctor
 ### 方式一：创建全新零 Cube 工程
 
 ```bash
-# 1. 创建工程（自动拉取芯片元数据验证）
-stm32 init my_robot --mcu STM32H723ZG --hse 25000000 --sysclk 480000000
+# 1. 创建工程（必须显式指定 --clock hse/hsi；使用 hse 时须指定 --hse 晶振频率）
+stm32 init my_robot --mcu STM32H723ZG --clock hse --hse 25000000 --sysclk 480000000
 cd my_robot
 
 # 2. 编辑 stm32.toml 配置时钟、HAL 时基、链接段与外设/DMA
-# 3. 生成 HAL 配置、时钟树、外设初始化、链接脚本与 CMake 片段到 generated/
-stm32 gen
-
-# 4. 编译（默认 Debug，加 -r 编译 Release）
+# 3. 编译（检测到 stm32.toml / stm32.lock 变更时自动增量生成 generated/）
 stm32 build
 
-# 5. 查看各内存域占用柱状图与最大符号
+# 4. 查看各内存域占用柱状图与最大符号（支持 C++ 符号 demangle）
 stm32 size --top 10
 
-# 6. 烧录并立即打开串口监视器
+# 5. 烧录并立即打开串口监视器
 stm32 flash --monitor
 ```
 

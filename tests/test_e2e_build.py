@@ -28,6 +28,10 @@ def _h7_e2e_ready() -> bool:
     return True
 
 
+def _h7_cpp_e2e_ready() -> bool:
+    return _h7_e2e_ready() and shutil.which("arm-none-eabi-g++") is not None
+
+
 @pytest.mark.skipif(not _h7_e2e_ready(), reason="arm-none-eabi-gcc/cmake/ninja or cached H7 pack not available")
 def test_h723_e2e_gen_build_size_and_weak_overrides(tmp_path: Path) -> None:
     proj = tmp_path / "h7_e2e"
@@ -199,6 +203,8 @@ int main(void)
     res1 = generate_project(proj)
     assert len(res1.files_written) == 9
     assert res1.warnings == []
+    assert (proj / "stm32.lock").is_file()
+    assert (proj / "generated" / ".stm32_stamp").is_file()
 
     res2 = generate_project(proj)
     assert res2.files_written == []
@@ -220,3 +226,69 @@ int main(void)
     ).stdout
     assert " T Error_Handler\n" in nm_out
     assert " T HardFault_Handler\n" in nm_out
+
+    # Editing stm32.toml triggers automatic regeneration during run_build without manual gen
+    toml_path = proj / "stm32.toml"
+    old_stamp = (proj / "generated" / ".stm32_stamp").read_text(encoding="utf-8")
+    toml_path.write_text(
+        toml_path.read_text(encoding="utf-8").replace('name = "h7_e2e"', 'name = "h7_e2e_v2"'),
+        encoding="utf-8",
+    )
+    build2 = run_build(proj, preset="Debug")
+    assert (proj / "generated" / ".stm32_stamp").read_text(encoding="utf-8") != old_stamp
+    assert build2.elf_path.name == "h7_e2e_v2.elf"
+
+
+@pytest.mark.skipif(not _h7_cpp_e2e_ready(), reason="arm-none-eabi-g++/cmake/ninja or cached H7 pack not available")
+def test_h723_cpp_e2e_no_unwind_and_output_name(tmp_path: Path) -> None:
+    proj = tmp_path / "h7_cpp"
+    init_project(proj, name="cpp_init", mcu="STM32H723VG", clock_source="hsi", cpp=True)
+
+    # Rename project.name in stm32.toml and verify run_build auto-generates & outputs renamed artifacts
+    toml_path = proj / "stm32.toml"
+    toml_path.write_text(
+        toml_path.read_text(encoding="utf-8").replace('name = "cpp_init"', 'name = "cpp_renamed"'),
+        encoding="utf-8",
+    )
+    (proj / "src" / "main.cpp").write_text(
+        """
+extern "C" {
+#include "board_config.h"
+}
+
+namespace demo {
+struct Motor {
+    volatile int32_t pos = 0;
+    __attribute__((noinline)) void step(int32_t delta) { pos += delta; }
+};
+static Motor g_motor;
+}
+
+int main(void)
+{
+    board_init();
+    while (1) {
+        demo::g_motor.step(1);
+    }
+}
+""",
+        encoding="utf-8",
+    )
+
+    build = run_build(proj, preset="Debug")
+    assert build.elf_path.name == "cpp_renamed.elf"
+    assert build.bin_path is not None and build.bin_path.name == "cpp_renamed.bin"
+    assert build.map_path is not None and build.map_path.name == "cpp_renamed.map"
+    assert (proj / "stm32.lock").is_file()
+
+    nm_out = subprocess.run(
+        ["arm-none-eabi-nm", "-C", str(build.elf_path)],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert "demo::Motor::step(" in nm_out
+    assert "__gnu_unwind_execute" not in nm_out
+
+    report = analyze_elf_size(proj, build.elf_path, top_n=20)
+    assert "FLASH" in [r.name for r in report.regions]

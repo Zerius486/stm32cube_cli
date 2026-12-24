@@ -56,7 +56,7 @@ jobs:
       - name: Install ARM toolchain, CMake, and Ninja
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-arm-none-eabi libnewlib-arm-none-eabi cmake ninja-build
+          sudo apt-get install -y --no-install-recommends gcc-arm-none-eabi libnewlib-arm-none-eabi libstdc++-arm-none-eabi-newlib cmake ninja-build
 
       - name: Install uv
         uses: astral-sh/setup-uv@v7
@@ -80,5 +80,5 @@ jobs:
 
       - name: Verify E2E prerequisites and run cross-compile test
         run: |
-          uv run --python 3.13 python -c "from tests.test_e2e_build import _h7_e2e_ready; assert _h7_e2e_ready(), 'E2E prerequisites missing'"
+          uv run --python 3.13 python -c "from tests.test_e2e_build import _h7_cpp_e2e_ready; assert _h7_cpp_e2e_ready(), 'E2E prerequisites missing'"
           uv run --python 3.13 pytest -v tests/test_e2e_build.py

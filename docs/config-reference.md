@@ -12,30 +12,38 @@ name = "my_robot"
 mcu = "STM32H723ZG"
 c_standard = "11"
 cpp = false
+# cxx_standard = "17"
 # hal_version = "v1.11.7"
+# cmsis_device_version = "v1.10.8"
 # cmsis_version = "v5.9.0_20250520"
 # extra_hal_modules = ["IWDG", "RNG"]
 ```
 
 | 字段 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `name` | `str` | 必填 | CMake 工程名与输出 `.elf/.bin/.hex` 文件名 |
+| `name` | `str` | 必填 | CMake 工程输出名（设置 `OUTPUT_NAME` 与 `.elf/.bin/.hex/.map` 文件名） |
 | `mcu` | `str` | 必填 | 目标型号（如 `STM32H723ZG`、`STM32F407VG`、`STM32F103C8`） |
-| `c_standard` | `str` | `"11"` | C 语言标准 |
-| `cpp` | `bool` | `false` | 是否启用 C++ 支持（`src/main.cpp`） |
-| `hal_version` | `str \| null` | `null` | 锁定 `cmsis-device` 与 `hal-driver` Git Tag（默认自动解析最新 Tag） |
-| `cmsis_version` | `str \| null` | `null` | 锁定 `cmsis-core` Tag（默认 `v5.9.0_20250520`） |
+| `c_standard` | `str` | `"11"` | C 语言标准（作用于 `stm32_bsp` 与主目标） |
+| `cpp` | `bool` | `false` | 是否启用裸机 C++ 支持（自动附加 `-fno-exceptions -fno-rtti -fno-threadsafe-statics`） |
+| `cxx_standard` | `str` | `"17"` | C++ 语言标准（仅 `cpp = true` 时生效） |
+| `hal_version` | `str \| null` | `null` | 覆盖 `stm32<series>xx-hal-driver` Tag（优先级高于 `stm32.lock`） |
+| `cmsis_device_version` | `str \| null` | `null` | 覆盖 `cmsis-device-<series>` Tag（优先级高于 `stm32.lock`） |
+| `cmsis_version` | `str \| null` | `null` | 覆盖 `cmsis-core` Tag（默认 `v5.9.0_20250520`，优先级高于 `stm32.lock`） |
 | `extra_hal_modules` | `list[str]` | `[]` | 额外启用的 HAL 模块（如 `["IWDG", "CRC"]`） |
+
+> **版本锁定 (`stm32.lock`)**：`stm32 gen` 与 `stm32 pack lock` 会将解析出的精确版本写入工程根目录的 `stm32.lock`（建议提交到 Git）。版本解析优先级为：`stm32.toml` 显式字段 > `stm32.lock` > 本地缓存/远端最新。
 
 ---
 
 ## 2. `[clock]`
 
+`[clock]` 与 `source` 为必填项，不再隐式猜测外部晶振频率：
+
 ```toml
 [clock]
-source = "hse"          # "hse" | "hsi"
-hse_hz = 25000000
-sysclk_hz = 480000000
+source = "hse"          # 必填："hse" | "hsi"
+hse_hz = 25000000       # source = "hse" 时必填；source = "hsi" 时可省略
+sysclk_hz = 480000000   # 可选；省略时使用系列默认主频
 pwr_supply = "ldo"      # "ldo" | "smps"（STM32H7 电源配置）
 ```
 

@@ -8,8 +8,8 @@
 
 | 命令 | 说明 | 常用参数 |
 | :--- | :--- | :--- |
-| `stm32 doctor` | 检查 `arm-none-eabi-*`、`cmake`、`ninja`、`git` 及各烧录后端 | 无 |
-| `stm32 init [DIR]` | 初始化零 Cube 工程骨架 | `--mcu/-m`（必填）、`--name/-n`、`--clock`（`hse`/`hsi`）、`--hse`、`--sysclk`、`--cpp`、`--force/-f` |
+| `stm32 doctor` | 检查 `arm-none-eabi-*`、`cmake`（>= 3.22）、`ninja`、`git` 及各烧录后端（识别 `BROKEN` 与 `gdb-multiarch` 回退） | 无 |
+| `stm32 init [DIR]` | 初始化零 Cube 工程骨架（含 `.gitignore`） | `--mcu/-m`（必填）、`--clock`（必填：`hse`/`hsi`）、`--hse`（`hse` 时必填）、`--name/-n`、`--sysclk`、`--cpp`、`--force/-f` |
 | `stm32 check` | 无副作用静态体检（无需拉取 HAL 包），打印外设频率/采样点、NVIC 优先级与 DMA 占用表 | `--dir/-C` |
 | `stm32 gen` | 校验芯片引脚/DMA/时钟并增量生成 `generated/`（自动清理过期产物） | `--dir/-C`、`--refresh-packs`（别名 `generate`） |
 | `stm32 import-ioc <FILE.ioc>` | 将 CubeMX `.ioc` 转为 `stm32.toml` 或完整新工程 | `--output/-o`、`--init-dir/-d`、`--force/-f` |
@@ -24,7 +24,8 @@
   - `--preset/-p <NAME>`：指定 CMake 预设（默认读 `stm32.toml` 或 `Debug`）
   - `--release/-r`：等价于 `--preset Release`
   - `--clean/-c`：清理对应预设构建目录后重新配置编译
-  - `--gen/-g`：编译前先执行一次 `stm32 gen`
+  - `--gen/-g`：编译前强制执行一次 `stm32 gen`
+  - `--no-gen`：跳过 `stm32.toml` / `stm32.lock` 变更自动重新生成
   - `--jobs/-j <N>`：并行编译线程数
 - **`stm32 size`**
   - `--preset/-p <NAME>` / `--elf <PATH>`：指定目标 `.elf`
@@ -40,6 +41,7 @@
   - `-m / --monitor`：烧录完成后自动打开串口监视器
   - `-v / --verify`：烧录后读回/校验
   - `-b / --backend`：`auto` / `probe-rs` / `openocd` / `pyocd` / `dfu` / `uart`
+  - `--connect-under-reset`：连接 SWD 探针时拉住复位脚（支持 `probe-rs` / `pyocd` / `openocd`）
   - `--probe`：`auto` / `cmsis-dap` / `stlink` / `jlink`
   - `--chip <MCU>`、`--speed <kHz>`、`--address <HEX>`、`--file <ELF_OR_BIN>`
   - UART ISP 专属：`--port <PORT>`、`--baud <BAUD>`、`--dtr-rts`（自动拉动 DTR=BOOT0 / RTS=NRST 复位进入 ROM Bootloader）
@@ -61,8 +63,9 @@ stm32 chip info STM32H723ZG
 # 查看外设所有可用引脚与 Alternate Function (AF)
 stm32 chip pins STM32H723ZG FDCAN1
 
-# 预先拉取/查看/清理某系列官方 HAL & CMSIS 缓存
-stm32 pack fetch h7
+# 预先拉取/锁定/查看/清理某系列官方 HAL & CMSIS 缓存
+stm32 pack fetch h7 --hal-version v1.11.7 --cmsis-device-version v1.10.8
+stm32 pack lock                    # 生成/校验 stm32.lock（加 --refresh 强制重新解析）
 stm32 pack list
 stm32 pack clean
 
