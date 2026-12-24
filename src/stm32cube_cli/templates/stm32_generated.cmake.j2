@@ -55,7 +55,7 @@ target_compile_options(stm32_bsp PRIVATE
     -Wall
     -fdata-sections
     -ffunction-sections
-    $<$<CONFIG:Debug>:-O0 -g3>
+    $<$<CONFIG:Debug>:-Og -g3>
     $<$<CONFIG:Release>:-O2 -g0>
 {% for f in extra_cflags %}
     {{ f }}
@@ -69,7 +69,7 @@ function(stm32_configure_target TARGET_NAME)
         -Wall
         -fdata-sections
         -ffunction-sections
-        $<$<CONFIG:Debug>:-O0 -g3>
+        $<$<CONFIG:Debug>:-Og -g3>
         $<$<CONFIG:Release>:-O2 -g0>
 {% if cpp %}
         $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions -fno-rtti -fno-threadsafe-statics>

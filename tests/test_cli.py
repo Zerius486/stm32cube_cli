@@ -265,3 +265,47 @@ def test_schema_cli_outputs_valid_json(tmp_path: Path) -> None:
     r2 = runner.invoke(cli_mod.app, ["schema", "-o", str(out_file)])
     assert r2.exit_code == 0 and out_file.is_file()
     assert json.loads(out_file.read_text(encoding="utf-8"))["$schema"].startswith("https://json-schema.org/")
+
+
+def test_run_clean_and_unified_release_flag(tmp_path: Path, monkeypatch) -> None:
+    from stm32cube_cli.builder import BuildResult
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "stm32.toml").write_text(
+        '[project]\nname = "demo"\nmcu = "STM32H723VG"\n\n[clock]\nsource = "hsi"\n',
+        encoding="utf-8",
+    )
+    elf = proj / "build" / "Release" / "demo.elf"
+    elf.parent.mkdir(parents=True)
+    elf.write_bytes(b"ELF")
+
+    seen_build: list[dict[str, object]] = []
+    seen_flash: list[dict[str, object]] = []
+    seen_rtt: list[list[str]] = []
+
+    def _fake_build(root: Path, preset=None, clean=False, jobs=None, run_gen=False, no_gen=False):
+        seen_build.append({"root": root, "preset": preset, "clean": clean, "no_gen": no_gen})
+        return BuildResult(root, preset or "Debug", elf.parent, elf, None, None, None)
+
+    monkeypatch.setattr(cli_mod, "run_build", _fake_build)
+    monkeypatch.setattr(cli_mod, "analyze_elf_size", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("skip")))
+    monkeypatch.setattr(cli_mod, "run_flash", lambda **kw: (seen_flash.append(kw) or ("probe-rs", None)))
+    monkeypatch.setattr(cli_mod, "run_rtt_session", lambda argv: seen_rtt.append(argv))
+
+    # `stm32 run -r --no-monitor --probe-id P1`
+    r1 = runner.invoke(cli_mod.app, ["run", "--dir", str(proj), "-r", "--no-monitor", "--probe-id", "P1"])
+    assert r1.exit_code == 0
+    assert seen_build[-1]["preset"] == "Release"
+    assert seen_flash[-1]["probe_id"] == "P1"
+
+    # `stm32 run -r --rtt --probe-id P2`
+    r2 = runner.invoke(cli_mod.app, ["run", "--dir", str(proj), "-r", "--rtt", "--probe-id", "P2"])
+    assert r2.exit_code == 0
+    assert seen_rtt[-1][0:2] == ["probe-rs", "run"]
+    assert "P2" in seen_rtt[-1]
+
+    # `stm32 clean --preset Release`
+    r3 = runner.invoke(cli_mod.app, ["clean", "--dir", str(proj), "--preset", "Release"])
+    assert r3.exit_code == 0
+    assert not elf.parent.exists()

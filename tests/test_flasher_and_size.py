@@ -241,3 +241,73 @@ def test_find_elf_artifact_isolated_per_preset(tmp_path: Path) -> None:
 
     with pytest.raises(FileNotFoundError, match="Release"):
         find_elf_artifact(tmp_path, preset="Release")
+
+
+def test_probe_id_h7_multibank_erase_and_rtt_argv(tmp_path: Path) -> None:
+    from stm32cube_cli.flasher import build_rtt_attach_argv, build_rtt_run_argv
+
+    elf = tmp_path / "app.elf"
+    elf.write_bytes(b"ELF")
+
+    # probe_id on probe-rs / pyocd / openocd
+    assert "--probe" in build_flash_argv("probe-rs", elf, mcu="STM32H723VG", probe_id="001122")
+    assert "001122" in build_flash_argv("probe-rs", elf, mcu="STM32H723VG", probe_id="001122")
+    py_argv = build_flash_argv("pyocd", elf, mcu="STM32H723VG", probe_id="ABC123")
+    assert "-u" in py_argv and "ABC123" in py_argv
+    oc_argv = build_flash_argv("openocd", elf, mcu="STM32H723VG", probe_id="SER99")
+    assert "adapter serial SER99" in oc_argv
+
+    # OpenOCD H7 erase loops over all flash banks
+    er_argv = build_erase_argv("openocd", mcu="STM32H743VI", probe_id="SER99")
+    assert "adapter serial SER99" in er_argv
+    erase_tcl = er_argv[-1]
+    assert "flash list" in erase_tcl and "stm32h7x mass_erase $i" in erase_tcl
+
+    # RTT run / attach argv
+    assert build_rtt_run_argv(elf, mcu="STM32H723VG", speed_khz=8000, connect_under_reset=True, probe_id="P1") == [
+        "probe-rs",
+        "run",
+        "--chip",
+        "STM32H723VG",
+        "--speed",
+        "8000",
+        "--probe",
+        "P1",
+        "--connect-under-reset",
+        str(elf),
+    ]
+    assert build_rtt_attach_argv(elf, mcu="STM32H723VG", speed_khz=4000, probe_id="P1") == [
+        "probe-rs",
+        "attach",
+        "--chip",
+        "STM32H723VG",
+        "--speed",
+        "4000",
+        "--probe",
+        "P1",
+        str(elf),
+    ]
+
+
+def test_clean_project_and_size_history(tmp_path: Path) -> None:
+    from stm32cube_cli.builder import clean_project, update_size_history
+
+    bdir = tmp_path / "build" / "Debug"
+    gdir = tmp_path / "generated"
+    bdir.mkdir(parents=True)
+    gdir.mkdir()
+    (bdir / "app.elf").write_bytes(b"ELF")
+    (tmp_path / "compile_commands.json").write_text("[]", encoding="utf-8")
+
+    d1 = update_size_history(bdir, {"FLASH": 1000, "RAM": 200})
+    assert d1 == {}
+    d2 = update_size_history(bdir, {"FLASH": 1128, "RAM": 180})
+    assert d2 == {"FLASH": 128, "RAM": -20}
+
+    removed = clean_project(tmp_path, preset="Debug", include_generated=False)
+    assert bdir in removed and not bdir.exists()
+    assert gdir.exists()
+
+    removed_all = clean_project(tmp_path, preset=None, include_generated=True)
+    assert gdir in removed_all and not gdir.exists()
+    assert not (tmp_path / "compile_commands.json").exists()

@@ -18,7 +18,7 @@ from rich.progress import BarColumn, DownloadColumn, Progress, TextColumn, Trans
 from rich.table import Table
 
 from stm32cube_cli import __version__
-from stm32cube_cli.builder import find_elf_artifact, run_build
+from stm32cube_cli.builder import BuildResult, clean_project, find_elf_artifact, run_build, update_size_history
 from stm32cube_cli.chip_db import get_chip_info, search_chips
 from stm32cube_cli.config import (
     AdcConfig,
@@ -46,7 +46,16 @@ from stm32cube_cli.config import (
     load_config,
 )
 from stm32cube_cli.doctor import check_environment
-from stm32cube_cli.flasher import list_probes, run_debug_session, run_erase, run_flash, run_reset
+from stm32cube_cli.flasher import (
+    build_rtt_attach_argv,
+    build_rtt_run_argv,
+    list_probes,
+    run_debug_session,
+    run_erase,
+    run_flash,
+    run_reset,
+    run_rtt_session,
+)
 from stm32cube_cli.generator import check_project, generate_project, init_project
 from stm32cube_cli.ioc_importer import import_ioc_to_dir
 from stm32cube_cli.monitor import run_monitor
@@ -419,6 +428,27 @@ def import_ioc_cmd(
         console.print(warn_table)
 
 
+def _print_compact_size(root: Path, build_res: BuildResult) -> None:
+    try:
+        report = analyze_elf_size(root, build_res.elf_path, top_n=0)
+    except Exception:
+        return
+    if not report.regions:
+        return
+    used_map = {r.name: r.used_bytes for r in report.regions}
+    deltas = update_size_history(build_res.build_dir, used_map)
+    for r in report.regions:
+        if r.used_bytes == 0 and r.name not in ("FLASH", "RAM"):
+            continue
+        delta_s = ""
+        if r.name in deltas:
+            d = deltas[r.name]
+            sign = "+" if d >= 0 else ""
+            delta_s = f" ({sign}{d:,} B)"
+        bar = _usage_bar(r.percent, width=14) if r.total_bytes > 0 else "[dim]N/A[/dim]"
+        console.print(f"  {r.name:<8} {bar}  {r.used_bytes:,} / {r.total_bytes:,} B{delta_s}")
+
+
 @app.command()
 def build(
     preset: Optional[str] = typer.Option(None, "--preset", "-p", help="CMake preset (e.g. Debug, Release)."),
@@ -442,11 +472,115 @@ def build(
         console.print(f"  BIN: {res.bin_path}")
     if res.hex_path:
         console.print(f"  HEX: {res.hex_path}")
+    _print_compact_size(root, res)
+
+
+@app.command()
+def clean(
+    preset: Optional[str] = typer.Option(None, "--preset", "-p", help="Only clean a specific build preset."),
+    generated: bool = typer.Option(False, "--generated", help="Also remove generated/ directory."),
+    project_dir: Optional[Path] = typer.Option(None, "--dir", "-C", help="Project directory."),
+) -> None:
+    """Remove build artifacts (and optionally generated/ files)."""
+    root = (project_dir or find_project_root()).resolve()
+    removed = clean_project(root, preset=preset, include_generated=generated)
+    if not removed:
+        console.print("Nothing to clean.")
+        return
+    for p in removed:
+        console.print(f"  - {p}")
+
+
+@app.command()
+def run(
+    preset: Optional[str] = typer.Option(None, "--preset", "-p", help="CMake preset (e.g. Debug, Release)."),
+    release: bool = typer.Option(False, "--release", "-r", help="Shorthand for `--preset Release`."),
+    clean_first: bool = typer.Option(False, "--clean", "-c", help="Clean build preset before compiling."),
+    no_gen: bool = typer.Option(False, "--no-gen", help="Skip automatic regeneration check before building."),
+    jobs: Optional[int] = typer.Option(None, "--jobs", "-j", help="Parallel build jobs."),
+    backend: Optional[str] = typer.Option(None, "--backend", "-b", help="auto, probe-rs, openocd, pyocd, dfu, uart."),
+    probe: Optional[str] = typer.Option(None, "--probe", help="auto, cmsis-dap, stlink, jlink."),
+    probe_id: Optional[str] = typer.Option(None, "--probe-id", help="Probe serial number / selector."),
+    chip: Optional[str] = typer.Option(None, "--chip", help="Target MCU (overrides stm32.toml)."),
+    speed_khz: Optional[int] = typer.Option(None, "--speed", help="SWD clock in kHz."),
+    verify: bool = typer.Option(False, "--verify", "-v", help="Verify flash after writing."),
+    connect_under_reset: bool = typer.Option(False, "--connect-under-reset", help="Assert reset while attaching SWD probe."),
+    rtt: bool = typer.Option(False, "--rtt", help="Use `probe-rs run` for flash + RTT log streaming."),
+    no_monitor: bool = typer.Option(False, "--no-monitor", help="Skip opening serial monitor after flashing."),
+    port: Optional[str] = typer.Option(None, "--port", help="Serial port for monitor or UART ISP."),
+    baud: Optional[int] = typer.Option(None, "--baud", help="Serial baud rate."),
+    timestamp: bool = typer.Option(False, "--timestamp", "-t", help="Prefix monitor lines with timestamps."),
+    project_dir: Optional[Path] = typer.Option(None, "--dir", "-C", help="Project directory."),
+) -> None:
+    """Build, flash, and monitor firmware in one command (use --rtt for probe-rs RTT)."""
+    root, cfg = _project_context(project_dir)
+    chosen_preset = "Release" if release else preset
+    effective_preset = chosen_preset or (cfg.build.preset if cfg else "Debug")
+    try:
+        build_res = run_build(root, preset=effective_preset, clean=clean_first, jobs=jobs, no_gen=no_gen)
+    except Exception as exc:
+        _fail(_format_config_error(exc))
+    console.print(f"[green]Build succeeded[/green] ({build_res.preset}): {build_res.elf_path}")
+    _print_compact_size(root, build_res)
+
+    eff_chip = chip or (cfg.project.mcu if cfg else None)
+    eff_speed = speed_khz or (cfg.flash.speed_khz if cfg else 4000)
+    eff_probe_id = probe_id or (cfg.flash.probe_id if cfg else None)
+
+    if rtt:
+        if not eff_chip:
+            _fail("`--chip <MCU>` (or stm32.toml) is required for `stm32 run --rtt`.")
+            raise AssertionError("unreachable")
+        try:
+            argv = build_rtt_run_argv(
+                build_res.elf_path,
+                mcu=eff_chip,
+                speed_khz=eff_speed,
+                connect_under_reset=connect_under_reset,
+                probe_id=eff_probe_id,
+            )
+            run_rtt_session(argv)
+        except Exception as exc:
+            _fail(str(exc))
+        return
+
+    eff_backend = backend or (cfg.flash.backend if cfg else "auto")
+    eff_probe = probe or (cfg.flash.probe if cfg else "auto")
+    eff_addr = cfg.flash.address if cfg else 0x08000000
+    eff_flash_port = port or (cfg.flash.port if cfg else None)
+    eff_flash_baud = baud or (cfg.flash.baud if cfg else 115200)
+    try:
+        used_backend, _ = run_flash(
+            artifact=build_res.elf_path,
+            backend=eff_backend,
+            probe=eff_probe,
+            mcu=eff_chip,
+            speed_khz=eff_speed,
+            address=eff_addr,
+            verify=verify,
+            connect_under_reset=connect_under_reset,
+            probe_id=eff_probe_id,
+            port=eff_flash_port,
+            baud=eff_flash_baud,
+        )
+        console.print(f"[green]Flashed[/green] {build_res.elf_path.name} via [bold]{used_backend}[/bold]")
+    except Exception as exc:
+        _fail(str(exc))
+
+    if not no_monitor:
+        mon_port = port or (cfg.monitor.port if cfg else "auto")
+        mon_baud = baud or (cfg.monitor.baud if cfg else 115200)
+        mon_ts = timestamp or (cfg.monitor.timestamp if cfg else False)
+        try:
+            run_monitor(port=mon_port, baud=mon_baud, timestamp=mon_ts, on_status=console.print)
+        except Exception as exc:
+            _fail(str(exc))
 
 
 @app.command()
 def size(
     preset: Optional[str] = typer.Option(None, "--preset", "-p", help="CMake preset (Debug/Release)."),
+    release: bool = typer.Option(False, "--release", "-r", help="Shorthand for `--preset Release`."),
     elf: Optional[Path] = typer.Option(None, "--elf", help="Explicit path to .elf file."),
     top: int = typer.Option(10, "--top", "-t", help="Show top N largest symbols (0 to hide)."),
     by_file: bool = typer.Option(False, "--by-file", help="Aggregate sizes by object file from .map."),
@@ -454,7 +588,7 @@ def size(
 ) -> None:
     """Show Flash/RAM memory usage bars and top symbol sizes."""
     root, cfg = _project_context(project_dir)
-    effective_preset = preset or (cfg.build.preset if cfg else "Debug")
+    effective_preset = "Release" if release else (preset or (cfg.build.preset if cfg else "Debug"))
     try:
         elf_path = find_elf_artifact(root, effective_preset, explicit_elf=elf)
         report = analyze_elf_size(root, elf_path, top_n=top, by_file=by_file)
@@ -507,9 +641,11 @@ def size(
 def flash(
     file: Optional[Path] = typer.Option(None, "--file", help="Explicit .elf or .bin firmware path."),
     preset: Optional[str] = typer.Option(None, "--preset", "-p", help="CMake preset (Debug/Release)."),
+    release: bool = typer.Option(False, "--release", "-r", help="Shorthand for `--preset Release`."),
     build_first: bool = typer.Option(False, "--build", "-B", help="Build before flashing."),
     backend: Optional[str] = typer.Option(None, "--backend", "-b", help="auto, probe-rs, openocd, pyocd, dfu, uart."),
     probe: Optional[str] = typer.Option(None, "--probe", help="auto, cmsis-dap, stlink, jlink."),
+    probe_id: Optional[str] = typer.Option(None, "--probe-id", help="Probe serial number / selector."),
     chip: Optional[str] = typer.Option(None, "--chip", help="Target MCU (overrides stm32.toml)."),
     speed_khz: Optional[int] = typer.Option(None, "--speed", help="SWD clock in kHz."),
     address: Optional[str] = typer.Option(None, "--address", help="Flash start address (hex or int)."),
@@ -525,7 +661,7 @@ def flash(
 ) -> None:
     """Flash firmware to STM32 via SWD (probe-rs/openocd/pyocd), USB DFU, or UART ISP."""
     root, cfg = _project_context(project_dir)
-    effective_preset = preset or (cfg.build.preset if cfg else "Debug")
+    effective_preset = "Release" if release else (preset or (cfg.build.preset if cfg else "Debug"))
 
     if build_first:
         try:
@@ -541,6 +677,7 @@ def flash(
 
     eff_backend = backend or (cfg.flash.backend if cfg else "auto")
     eff_probe = probe or (cfg.flash.probe if cfg else "auto")
+    eff_probe_id = probe_id or (cfg.flash.probe_id if cfg else None)
     eff_chip = chip or (cfg.project.mcu if cfg else None)
     eff_speed = speed_khz or (cfg.flash.speed_khz if cfg else 4000)
     eff_addr = int(address, 0) if address else (cfg.flash.address if cfg else 0x08000000)
@@ -589,6 +726,7 @@ def flash(
                 address=eff_addr,
                 verify=verify,
                 connect_under_reset=connect_under_reset,
+                probe_id=eff_probe_id,
                 port=eff_port,
                 baud=eff_baud,
             )
@@ -610,6 +748,7 @@ def flash(
 def reset(
     backend: Optional[str] = typer.Option(None, "--backend", "-b"),
     probe: Optional[str] = typer.Option(None, "--probe"),
+    probe_id: Optional[str] = typer.Option(None, "--probe-id", help="Probe serial number / selector."),
     chip: Optional[str] = typer.Option(None, "--chip"),
     project_dir: Optional[Path] = typer.Option(None, "--dir", "-C"),
 ) -> None:
@@ -619,6 +758,7 @@ def reset(
         used = run_reset(
             backend=backend or (cfg.flash.backend if cfg else "auto"),
             probe=probe or (cfg.flash.probe if cfg else "auto"),
+            probe_id=probe_id or (cfg.flash.probe_id if cfg else None),
             mcu=chip or (cfg.project.mcu if cfg else None),
         )
         console.print(f"[green]Reset target[/green] via {used}")
@@ -630,6 +770,7 @@ def reset(
 def erase(
     backend: Optional[str] = typer.Option(None, "--backend", "-b"),
     probe: Optional[str] = typer.Option(None, "--probe"),
+    probe_id: Optional[str] = typer.Option(None, "--probe-id", help="Probe serial number / selector."),
     chip: Optional[str] = typer.Option(None, "--chip"),
     project_dir: Optional[Path] = typer.Option(None, "--dir", "-C"),
 ) -> None:
@@ -639,6 +780,7 @@ def erase(
         used = run_erase(
             backend=backend or (cfg.flash.backend if cfg else "auto"),
             probe=probe or (cfg.flash.probe if cfg else "auto"),
+            probe_id=probe_id or (cfg.flash.probe_id if cfg else None),
             mcu=chip or (cfg.project.mcu if cfg else None),
         )
         console.print(f"[green]Erased flash[/green] via {used}")
@@ -653,10 +795,35 @@ def monitor(
     timestamp: bool = typer.Option(False, "--timestamp", "-t", help="Prefix lines with timestamps."),
     hex_mode: bool = typer.Option(False, "--hex", help="Print raw bytes as hex."),
     no_reconnect: bool = typer.Option(False, "--no-reconnect", help="Exit on disconnect instead of reconnecting."),
+    rtt: bool = typer.Option(False, "--rtt", help="Attach via `probe-rs attach` for SWD RTT logs."),
+    preset: Optional[str] = typer.Option(None, "--preset", "-p", help="CMake preset for RTT/decode ELF lookup."),
+    release: bool = typer.Option(False, "--release", "-r", help="Shorthand for `--preset Release`."),
+    elf: Optional[Path] = typer.Option(None, "--elf", help="Explicit path to .elf for --rtt or decoding."),
+    probe_id: Optional[str] = typer.Option(None, "--probe-id", help="Probe serial number / selector (for --rtt)."),
+    chip: Optional[str] = typer.Option(None, "--chip", help="Target MCU (for --rtt)."),
+    speed_khz: Optional[int] = typer.Option(None, "--speed", help="SWD clock in kHz (for --rtt)."),
     project_dir: Optional[Path] = typer.Option(None, "--dir", "-C"),
 ) -> None:
-    """Open interactive serial monitor."""
-    _, cfg = _project_context(project_dir)
+    """Open interactive serial monitor (or probe-rs RTT with --rtt)."""
+    root, cfg = _project_context(project_dir)
+    if rtt:
+        effective_preset = "Release" if release else (preset or (cfg.build.preset if cfg else "Debug"))
+        eff_chip = chip or (cfg.project.mcu if cfg else None)
+        if not eff_chip:
+            _fail("`--chip <MCU>` (or stm32.toml) is required for `stm32 monitor --rtt`.")
+            raise AssertionError("unreachable")
+        try:
+            elf_path = find_elf_artifact(root, effective_preset, explicit_elf=elf)
+            argv = build_rtt_attach_argv(
+                elf_path=elf_path,
+                mcu=eff_chip,
+                speed_khz=speed_khz or (cfg.flash.speed_khz if cfg else 4000),
+                probe_id=probe_id or (cfg.flash.probe_id if cfg else None),
+            )
+            run_rtt_session(argv)
+        except Exception as exc:
+            _fail(str(exc))
+        return
     eff_port = port or (cfg.monitor.port if cfg else "auto")
     eff_baud = baud or (cfg.monitor.baud if cfg else 115200)
     eff_ts = timestamp or (cfg.monitor.timestamp if cfg else False)
@@ -676,9 +843,11 @@ def monitor(
 @app.command()
 def debug(
     preset: Optional[str] = typer.Option(None, "--preset", "-p"),
+    release: bool = typer.Option(False, "--release", "-r", help="Shorthand for `--preset Release`."),
     elf: Optional[Path] = typer.Option(None, "--elf"),
     backend: Optional[str] = typer.Option(None, "--backend", "-b"),
     probe: Optional[str] = typer.Option(None, "--probe"),
+    probe_id: Optional[str] = typer.Option(None, "--probe-id", help="Probe serial number / selector."),
     chip: Optional[str] = typer.Option(None, "--chip"),
     port: int = typer.Option(3333, "--port", help="GDB server TCP port."),
     no_gdb: bool = typer.Option(False, "--no-gdb", help="Only launch GDB server without attaching arm-none-eabi-gdb."),
@@ -686,13 +855,14 @@ def debug(
 ) -> None:
     """Launch a GDB server and attach arm-none-eabi-gdb."""
     root, cfg = _project_context(project_dir)
-    effective_preset = preset or (cfg.build.preset if cfg else "Debug")
+    effective_preset = "Release" if release else (preset or (cfg.build.preset if cfg else "Debug"))
     try:
         elf_path = find_elf_artifact(root, effective_preset, explicit_elf=elf)
         run_debug_session(
             elf_path=elf_path,
             backend=backend or (cfg.flash.backend if cfg else "auto"),
             probe=probe or (cfg.flash.probe if cfg else "auto"),
+            probe_id=probe_id or (cfg.flash.probe_id if cfg else None),
             mcu=chip or (cfg.project.mcu if cfg else None),
             port=port,
             no_gdb=no_gdb,

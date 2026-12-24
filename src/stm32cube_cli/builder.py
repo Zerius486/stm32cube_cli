@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 from dataclasses import dataclass
@@ -109,6 +110,83 @@ def ensure_bin_from_elf(elf_path: Path) -> Path:
     return bin_path
 
 
+def _sync_compile_commands(project_root: Path, build_dir: Path) -> None:
+    """Mirror build_dir/compile_commands.json to project_root/compile_commands.json."""
+    src = build_dir / "compile_commands.json"
+    if not src.is_file():
+        return
+    dst = project_root / "compile_commands.json"
+    try:
+        if dst.is_symlink() or dst.is_file():
+            dst.unlink()
+        if os.name != "nt":
+            rel = os.path.relpath(src, project_root)
+            os.symlink(rel, dst)
+        else:
+            shutil.copy2(src, dst)
+    except OSError:
+        try:
+            shutil.copy2(src, dst)
+        except OSError:
+            pass
+
+
+def clean_project(
+    project_root: Path,
+    preset: str | None = None,
+    include_generated: bool = False,
+) -> list[Path]:
+    """Remove build outputs (for a preset or entire build/), stale compile_commands.json, and optionally generated/."""
+    project_root = project_root.resolve()
+    removed: list[Path] = []
+    if preset:
+        target = _resolve_preset_binary_dir(project_root, preset)
+        if target.exists():
+            shutil.rmtree(target)
+            removed.append(target)
+    else:
+        build_root = project_root / "build"
+        if build_root.exists():
+            shutil.rmtree(build_root)
+            removed.append(build_root)
+
+    cc_path = project_root / "compile_commands.json"
+    if cc_path.is_symlink():
+        if not cc_path.exists() or preset is None:
+            cc_path.unlink()
+            removed.append(cc_path)
+    elif preset is None and cc_path.is_file():
+        cc_path.unlink()
+        removed.append(cc_path)
+
+    if include_generated:
+        gen_dir = project_root / "generated"
+        if gen_dir.exists():
+            shutil.rmtree(gen_dir)
+            removed.append(gen_dir)
+    return removed
+
+
+def update_size_history(build_dir: Path, region_used: dict[str, int]) -> dict[str, int]:
+    """Compare region usage against previous build in build_dir and persist latest snapshot."""
+    hist_path = build_dir / ".stm32_last_size.json"
+    prev: dict[str, int] = {}
+    if hist_path.is_file():
+        try:
+            raw = json.loads(hist_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                prev = {str(k): int(v) for k, v in raw.items()}
+        except Exception:
+            prev = {}
+    deltas = {name: used - prev[name] for name, used in region_used.items() if name in prev}
+    try:
+        hist_path.parent.mkdir(parents=True, exist_ok=True)
+        hist_path.write_text(json.dumps(region_used, indent=2) + "\n", encoding="utf-8")
+    except OSError:
+        pass
+    return deltas
+
+
 def run_build(
     project_root: Path,
     preset: str | None = None,
@@ -173,6 +251,8 @@ def run_build(
 
     if not bin_candidate.is_file() and shutil.which("arm-none-eabi-objcopy"):
         bin_candidate = ensure_bin_from_elf(elf_path)
+
+    _sync_compile_commands(project_root, build_dir)
 
     return BuildResult(
         project_root=project_root,

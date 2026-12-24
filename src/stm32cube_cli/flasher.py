@@ -72,6 +72,18 @@ def detect_backend(preferred: str = "auto", probe: str = "auto") -> str:
     )
 
 
+def _append_probe_id(cmd: list[str], backend: str, probe_id: str | None) -> list[str]:
+    if not probe_id:
+        return cmd
+    if backend == "probe-rs":
+        cmd.extend(["--probe", probe_id])
+    elif backend == "pyocd":
+        cmd.extend(["-u", probe_id])
+    elif backend == "openocd":
+        cmd.extend(["-c", f"adapter serial {probe_id}"])
+    return cmd
+
+
 def build_flash_argv(
     backend: str,
     artifact: Path,
@@ -81,6 +93,7 @@ def build_flash_argv(
     address: int = 0x08000000,
     verify: bool = False,
     connect_under_reset: bool = False,
+    probe_id: str | None = None,
 ) -> list[str]:
     """Construct subprocess argv for external flasher backends (probe-rs, openocd, pyocd, dfu)."""
     b = backend.lower()
@@ -88,6 +101,7 @@ def build_flash_argv(
         if not mcu:
             raise ValueError("`--chip <MCU>` (or stm32.toml) is required for probe-rs")
         cmd = ["probe-rs", "download", "--chip", mcu, "--speed", str(speed_khz)]
+        _append_probe_id(cmd, "probe-rs", probe_id)
         if connect_under_reset:
             cmd.append("--connect-under-reset")
         if verify:
@@ -99,6 +113,7 @@ def build_flash_argv(
 
     if b == "pyocd":
         cmd = ["pyocd", "flash", "-f", f"{speed_khz}k"]
+        _append_probe_id(cmd, "pyocd", probe_id)
         if connect_under_reset:
             cmd.extend(["-M", "under-reset"])
         if mcu:
@@ -118,6 +133,7 @@ def build_flash_argv(
         else:
             prog_cmd = f'program "{prog_path}"{verify_kw} reset exit'
         cmd = ["openocd", "-f", iface, "-f", target]
+        _append_probe_id(cmd, "openocd", probe_id)
         if connect_under_reset:
             cmd.extend(["-c", "reset_config srst_only srst_nogate connect_assert_srst"])
         cmd.extend(["-c", prog_cmd])
@@ -140,42 +156,105 @@ def build_flash_argv(
     raise ValueError(f"Unsupported external flash backend '{backend}'")
 
 
-def build_reset_argv(backend: str, mcu: str | None = None, probe: str = "auto") -> list[str]:
+def build_reset_argv(
+    backend: str,
+    mcu: str | None = None,
+    probe: str = "auto",
+    probe_id: str | None = None,
+) -> list[str]:
     """Construct subprocess argv to reset the target MCU."""
     b = backend.lower()
     if b == "probe-rs":
         if not mcu:
             raise ValueError("`--chip <MCU>` (or stm32.toml) is required for probe-rs reset")
-        return ["probe-rs", "reset", "--chip", mcu]
+        cmd = ["probe-rs", "reset", "--chip", mcu]
+        return _append_probe_id(cmd, "probe-rs", probe_id)
     if b == "pyocd":
         cmd = ["pyocd", "reset"]
+        _append_probe_id(cmd, "pyocd", probe_id)
         if mcu:
             cmd.extend(["-t", mcu.lower()])
         return cmd
     if b == "openocd":
         iface = OPENOCD_INTERFACE_MAP.get(probe.lower(), "interface/cmsis-dap.cfg")
         target = OPENOCD_TARGET_MAP.get(infer_series_from_mcu(mcu), "target/stm32h7x.cfg")
-        return ["openocd", "-f", iface, "-f", target, "-c", "init; reset run; exit"]
+        cmd = ["openocd", "-f", iface, "-f", target]
+        _append_probe_id(cmd, "openocd", probe_id)
+        cmd.extend(["-c", "init; reset run; exit"])
+        return cmd
     raise ValueError(f"Reset is not supported for backend '{backend}'")
 
 
-def build_erase_argv(backend: str, mcu: str | None = None, probe: str = "auto") -> list[str]:
+def build_erase_argv(
+    backend: str,
+    mcu: str | None = None,
+    probe: str = "auto",
+    probe_id: str | None = None,
+) -> list[str]:
     """Construct subprocess argv to mass-erase the target MCU flash."""
     b = backend.lower()
     if b == "probe-rs":
         if not mcu:
             raise ValueError("`--chip <MCU>` (or stm32.toml) is required for probe-rs erase")
-        return ["probe-rs", "erase", "--chip", mcu]
+        cmd = ["probe-rs", "erase", "--chip", mcu]
+        return _append_probe_id(cmd, "probe-rs", probe_id)
     if b == "pyocd":
         cmd = ["pyocd", "erase", "--chip"]
+        _append_probe_id(cmd, "pyocd", probe_id)
         if mcu:
             cmd.extend(["-t", mcu.lower()])
         return cmd
     if b == "openocd":
         iface = OPENOCD_INTERFACE_MAP.get(probe.lower(), "interface/cmsis-dap.cfg")
         target = OPENOCD_TARGET_MAP.get(infer_series_from_mcu(mcu), "target/stm32h7x.cfg")
-        return ["openocd", "-f", iface, "-f", target, "-c", "init; reset halt; stm32h7x mass_erase 0; exit" if infer_series_from_mcu(mcu) == "h7" else "init; reset halt; flash erase_sector 0 0 last; exit"]
+        erase_cmd = (
+            "init; reset halt; for {set i 0} {$i < [llength [flash list]]} {incr i} { stm32h7x mass_erase $i }; exit"
+            if infer_series_from_mcu(mcu) == "h7"
+            else "init; reset halt; flash erase_sector 0 0 last; exit"
+        )
+        cmd = ["openocd", "-f", iface, "-f", target]
+        _append_probe_id(cmd, "openocd", probe_id)
+        cmd.extend(["-c", erase_cmd])
+        return cmd
     raise ValueError(f"Erase via CLI is not supported for backend '{backend}'")
+
+
+def build_rtt_run_argv(
+    elf_path: Path,
+    mcu: str,
+    speed_khz: int = 4000,
+    connect_under_reset: bool = False,
+    probe_id: str | None = None,
+) -> list[str]:
+    """Construct `probe-rs run` argv for flash + reset + RTT streaming."""
+    cmd = ["probe-rs", "run", "--chip", mcu, "--speed", str(speed_khz)]
+    _append_probe_id(cmd, "probe-rs", probe_id)
+    if connect_under_reset:
+        cmd.append("--connect-under-reset")
+    cmd.append(str(elf_path))
+    return cmd
+
+
+def build_rtt_attach_argv(
+    elf_path: Path,
+    mcu: str,
+    speed_khz: int = 4000,
+    probe_id: str | None = None,
+) -> list[str]:
+    """Construct `probe-rs attach` argv for non-intrusive RTT streaming."""
+    cmd = ["probe-rs", "attach", "--chip", mcu, "--speed", str(speed_khz)]
+    _append_probe_id(cmd, "probe-rs", probe_id)
+    cmd.append(str(elf_path))
+    return cmd
+
+
+def run_rtt_session(argv: list[str]) -> None:
+    """Execute a probe-rs RTT run/attach session."""
+    if not shutil.which("probe-rs"):
+        raise RuntimeError("`probe-rs` not found on PATH; install probe-rs to use --rtt.")
+    proc = subprocess.run(argv, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(f"probe-rs RTT session exited with code {proc.returncode}")
 
 
 def run_flash(
@@ -187,6 +266,7 @@ def run_flash(
     address: int = 0x08000000,
     verify: bool = False,
     connect_under_reset: bool = False,
+    probe_id: str | None = None,
     port: str | None = None,
     baud: int = 115200,
     dtr_rts_reset: bool = False,
@@ -219,6 +299,7 @@ def run_flash(
         address=address,
         verify=verify,
         connect_under_reset=connect_under_reset,
+        probe_id=probe_id,
     )
     proc = subprocess.run(argv, check=False)
     if proc.returncode != 0:
@@ -226,7 +307,7 @@ def run_flash(
 
     if resolved == "probe-rs":
         # probe-rs download does not always reset the core automatically
-        reset_argv = build_reset_argv("probe-rs", mcu=mcu, probe=probe)
+        reset_argv = build_reset_argv("probe-rs", mcu=mcu, probe=probe, probe_id=probe_id)
         reset_proc = subprocess.run(reset_argv, check=False)
         if reset_proc.returncode != 0:
             raise RuntimeError(
@@ -236,18 +317,28 @@ def run_flash(
     return resolved, None
 
 
-def run_reset(backend: str = "auto", probe: str = "auto", mcu: str | None = None) -> str:
+def run_reset(
+    backend: str = "auto",
+    probe: str = "auto",
+    mcu: str | None = None,
+    probe_id: str | None = None,
+) -> str:
     resolved = detect_backend(backend, probe)
-    argv = build_reset_argv(resolved, mcu=mcu, probe=probe)
+    argv = build_reset_argv(resolved, mcu=mcu, probe=probe, probe_id=probe_id)
     proc = subprocess.run(argv, check=False)
     if proc.returncode != 0:
         raise RuntimeError(f"Reset failed ({resolved}, exit {proc.returncode})")
     return resolved
 
 
-def run_erase(backend: str = "auto", probe: str = "auto", mcu: str | None = None) -> str:
+def run_erase(
+    backend: str = "auto",
+    probe: str = "auto",
+    mcu: str | None = None,
+    probe_id: str | None = None,
+) -> str:
     resolved = detect_backend(backend, probe)
-    argv = build_erase_argv(resolved, mcu=mcu, probe=probe)
+    argv = build_erase_argv(resolved, mcu=mcu, probe=probe, probe_id=probe_id)
     proc = subprocess.run(argv, check=False)
     if proc.returncode != 0:
         raise RuntimeError(f"Erase failed ({resolved}, exit {proc.returncode})")
@@ -318,6 +409,7 @@ def run_debug_session(
     elf_path: Path,
     backend: str = "auto",
     probe: str = "auto",
+    probe_id: str | None = None,
     mcu: str | None = None,
     port: int = 3333,
     no_gdb: bool = False,
@@ -328,14 +420,18 @@ def run_debug_session(
         if not mcu:
             raise ValueError("`--chip <MCU>` (or stm32.toml) is required for probe-rs gdb")
         srv_cmd = ["probe-rs", "gdb", "--chip", mcu, "--gdb-connection-string", f"127.0.0.1:{port}"]
+        _append_probe_id(srv_cmd, "probe-rs", probe_id)
     elif resolved == "pyocd":
         srv_cmd = ["pyocd", "gdbserver", "-p", str(port)]
+        _append_probe_id(srv_cmd, "pyocd", probe_id)
         if mcu:
             srv_cmd.extend(["-t", mcu.lower()])
     elif resolved == "openocd":
         iface = OPENOCD_INTERFACE_MAP.get(probe.lower(), "interface/cmsis-dap.cfg")
         target = OPENOCD_TARGET_MAP.get(infer_series_from_mcu(mcu), "target/stm32h7x.cfg")
-        srv_cmd = ["openocd", "-f", iface, "-f", target, "-c", f"gdb_port {port}"]
+        srv_cmd = ["openocd", "-f", iface, "-f", target]
+        _append_probe_id(srv_cmd, "openocd", probe_id)
+        srv_cmd.extend(["-c", f"gdb_port {port}"])
     else:
         raise ValueError(f"GDB debug is not supported with backend '{resolved}'")
 
