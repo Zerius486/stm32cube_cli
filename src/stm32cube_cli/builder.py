@@ -42,12 +42,25 @@ def _resolve_preset_binary_dir(project_root: Path, preset: str) -> Path:
     return project_root / "build" / preset
 
 
-def find_elf_artifact(project_root: Path, preset: str = "Debug", explicit_elf: Path | None = None) -> Path:
+def find_elf_artifact(
+    project_root: Path,
+    preset: str = "Debug",
+    explicit_elf: Path | None = None,
+    preferred_name: str | None = None,
+) -> Path:
     """Locate the built .elf artifact for a project."""
     if explicit_elf is not None:
         if not explicit_elf.is_file():
             raise FileNotFoundError(f"ELF file not found: {explicit_elf}")
         return explicit_elf
+
+    if preferred_name is None:
+        toml_path = project_root / "stm32.toml"
+        if toml_path.is_file():
+            try:
+                preferred_name = load_config(toml_path).project.name
+            except Exception:
+                preferred_name = None
 
     bdir = _resolve_preset_binary_dir(project_root, preset)
     preset_fallback = project_root / "build" / preset
@@ -62,11 +75,17 @@ def find_elf_artifact(project_root: Path, preset: str = "Debug", explicit_elf: P
     for directory in search_dirs:
         if directory.is_dir():
             # Exclude CMakeFiles compiler test artifacts
-            elfs = sorted(
+            elfs = [
                 p for p in directory.glob("*.elf") if "CMakeFiles" not in p.parts
-            )
-            if elfs:
-                return elfs[0]
+            ]
+            if not elfs:
+                continue
+            if preferred_name:
+                preferred = directory / f"{preferred_name}.elf"
+                if preferred in elfs:
+                    return preferred
+            elfs.sort(key=lambda p: (-p.stat().st_mtime, p.name))
+            return elfs[0]
 
     raise FileNotFoundError(
         f"No .elf artifact found for preset '{preset}' in {bdir}. Run `stm32 build --preset {preset}` first."
@@ -147,7 +166,7 @@ def run_build(
     if proc.returncode != 0:
         raise RuntimeError(f"CMake build failed with exit code {proc.returncode}")
 
-    elf_path = find_elf_artifact(project_root, effective_preset)
+    elf_path = find_elf_artifact(project_root, effective_preset, preferred_name=cfg.project.name if cfg else None)
     bin_candidate = elf_path.with_suffix(".bin")
     hex_candidate = elf_path.with_suffix(".hex")
     map_candidate = elf_path.with_suffix(".map")

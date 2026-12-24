@@ -214,12 +214,30 @@ def test_flasher_spaces_connect_under_reset_and_probe_rs_reset_failure(tmp_path:
 
 
 def test_find_elf_artifact_isolated_per_preset(tmp_path: Path) -> None:
+    import os
+    import time
     from stm32cube_cli.builder import find_elf_artifact
 
     dbg_dir = tmp_path / "build" / "Debug"
     dbg_dir.mkdir(parents=True)
-    (dbg_dir / "app.elf").write_bytes(b"DBG")
+    old_elf = dbg_dir / "a_old.elf"
+    new_elf = dbg_dir / "z_new.elf"
+    old_elf.write_bytes(b"OLD")
+    new_elf.write_bytes(b"NEW")
 
-    assert find_elf_artifact(tmp_path, preset="Debug") == dbg_dir / "app.elf"
+    # Without stm32.toml, prefer newest mtime
+    now = time.time()
+    os.utime(old_elf, (now - 10.0, now - 10.0))
+    os.utime(new_elf, (now, now))
+    assert find_elf_artifact(tmp_path, preset="Debug") == new_elf
+
+    # Even if a_old.elf has a newer mtime, stm32.toml project.name takes precedence
+    os.utime(old_elf, (now + 10.0, now + 10.0))
+    (tmp_path / "stm32.toml").write_text(
+        '[project]\nname = "z_new"\nmcu = "STM32H723VG"\n\n[clock]\nsource = "hsi"\n',
+        encoding="utf-8",
+    )
+    assert find_elf_artifact(tmp_path, preset="Debug") == new_elf
+
     with pytest.raises(FileNotFoundError, match="Release"):
         find_elf_artifact(tmp_path, preset="Release")
