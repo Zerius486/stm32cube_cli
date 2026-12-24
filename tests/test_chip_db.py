@@ -97,6 +97,7 @@ def test_pin_af_lookup_and_conflict_detection() -> None:
     cfg = Stm32Config.model_validate(
         {
             "project": {"name": "demo", "mcu": "STM32H723ZG"},
+            "clock": {"source": "hse", "hse_hz": 25_000_000},
             "peripherals": {
                 "gpio": {"led": {"pin": "PA9"}},
                 "uart": {"USART1": {"tx": "PA9", "rx": "PA10"}},
@@ -135,6 +136,7 @@ def test_h7_adc_inp_pin_validation() -> None:
     cfg = Stm32Config.model_validate(
         {
             "project": {"name": "adc_demo", "mcu": "STM32H723VG"},
+            "clock": {"source": "hse", "hse_hz": 25_000_000},
             "peripherals": {
                 "adc": {"ADC1": {"channels": {4: "PC4", 15: "PA3"}}},
             },

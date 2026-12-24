@@ -18,7 +18,7 @@ from stm32cube_cli.chip_db import (
     resolve_dma_assignments,
     validate_pins,
 )
-from stm32cube_cli.clock_solver import ClockSolution, solve_clock
+from stm32cube_cli.clock_solver import ClockSolution, _default_target_sysclk, solve_clock
 from stm32cube_cli.config import CanConfig, Stm32Config, load_config
 from stm32cube_cli.packs import (
     SeriesPacks,
@@ -331,7 +331,7 @@ def determine_enabled_hal_modules(config: Stm32Config, chip: ChipInfo) -> set[st
 def patch_hal_conf(
     template_path: Path,
     enabled_modules: set[str],
-    hse_hz: int,
+    hse_hz: int | None,
     tick_int_priority: int = 15,
 ) -> str:
     """Transform ST's hal_conf_template.h into a trimmed stm32<series>xx_hal_conf.h."""
@@ -350,7 +350,7 @@ def patch_hal_conf(
                 out.append(f"{indent}/* #define {macro} */{newline}")
             continue
 
-        if re.match(r"^\s*#define\s+HSE_VALUE\b", line):
+        if hse_hz is not None and re.match(r"^\s*#define\s+HSE_VALUE\b", line):
             out.append(f"#define HSE_VALUE    ((uint32_t){hse_hz}U)\n")
             continue
 
@@ -399,13 +399,21 @@ def init_project(
     target_dir: Path,
     name: str,
     mcu: str,
-    clock_source: str = "hse",
-    hse_hz: int = 25_000_000,
+    clock_source: str,
+    hse_hz: int | None = None,
     sysclk_hz: int | None = None,
     cpp: bool = False,
     force: bool = False,
 ) -> list[Path]:
     """Scaffold a new STM32 project directory with stm32.toml, CMake, clangd, and src/main.c."""
+    src = clock_source.strip().lower()
+    if src not in ("hse", "hsi"):
+        raise ValueError(f"Invalid clock source '{clock_source}'; expected 'hse' or 'hsi'")
+    if src == "hse" and (hse_hz is None or hse_hz <= 0):
+        raise ValueError("clock_source='hse' requires a positive hse_hz (e.g. --hse 25000000)")
+    if src == "hsi" and hse_hz is not None:
+        raise ValueError("hse_hz cannot be specified when clock_source='hsi'")
+
     env = _jinja_env()
     target_dir = target_dir.resolve()
     target_dir.mkdir(parents=True, exist_ok=True)
@@ -418,9 +426,10 @@ def init_project(
         "mcu": chip.name,
         "c_standard": "11",
         "cpp": cpp,
-        "clock_source": clock_source,
+        "clock_source": src,
         "hse_hz": hse_hz,
         "sysclk_hz": sysclk_hz,
+        "default_sysclk_hz": _default_target_sysclk(chip),
     }
 
     files_spec = [
@@ -723,6 +732,12 @@ def _build_template_context(
         else {}
     )
     warnings: list[str] = []
+    if clock.error_hz > 0:
+        target_hz = config.clock.sysclk_hz or _default_target_sysclk(chip)
+        warnings.append(
+            f"Solved SYSCLK={clock.sysclk_hz} Hz deviates from target {target_hz} Hz "
+            f"by {clock.error_hz} Hz ({clock.error_hz / target_hz * 100:.2f}%)."
+        )
     periph_summary: list[tuple[str, str, str]] = []
     nvic_summary: list[tuple[int, str, str]] = []
     dma_summary: list[tuple[str, str, str, str, int]] = []

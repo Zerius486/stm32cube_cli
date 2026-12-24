@@ -6,11 +6,13 @@ cpp = {{ "true" if cpp else "false" }}
 
 [clock]
 source = "{{ clock_source }}"
+{% if clock_source == "hse" %}
 hse_hz = {{ hse_hz }}
+{% endif %}
 {% if sysclk_hz %}
 sysclk_hz = {{ sysclk_hz }}
 {% else %}
-# sysclk_hz = 480000000
+# sysclk_hz = {{ default_sysclk_hz }}
 {% endif %}
 
 # Example GPIO & peripheral sections:

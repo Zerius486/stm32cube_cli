@@ -111,6 +111,7 @@ def test_render_h7_and_f1_templates(tmp_path: Path) -> None:
     cfg = Stm32Config.model_validate(
         {
             "project": {"name": "bot", "mcu": "STM32H723ZG"},
+            "clock": {"source": "hse", "hse_hz": 25_000_000},
             "peripherals": {
                 "gpio": {"btn": {"pin": "PC13", "mode": "exti_falling", "pull": "up"}},
                 "uart": {"USART1": {"tx": "PA9", "rx": "PA10", "rs485_de": "PA12", "baud": 921600, "irq": True}},
@@ -297,6 +298,7 @@ def test_can_manual_timing_validation_and_auto_solve(tmp_path: Path) -> None:
     cfg_bad = Stm32Config.model_validate(
         {
             "project": {"name": "bot", "mcu": "STM32H723ZG"},
+            "clock": {"source": "hse", "hse_hz": 25_000_000},
             "peripherals": {
                 "can": {
                     "FDCAN1": {
@@ -327,6 +329,7 @@ def test_can_manual_timing_validation_and_auto_solve(tmp_path: Path) -> None:
     cfg_partial = Stm32Config.model_validate(
         {
             "project": {"name": "bot", "mcu": "STM32H723ZG"},
+            "clock": {"source": "hse", "hse_hz": 25_000_000},
             "peripherals": {"can": {"FDCAN1": {"tx": "PD1", "rx": "PD0", "baud": 1_000_000, "prescaler": 5}}},
         }
     )
@@ -346,6 +349,7 @@ def test_can_manual_timing_validation_and_auto_solve(tmp_path: Path) -> None:
     cfg_ok = Stm32Config.model_validate(
         {
             "project": {"name": "bot", "mcu": "STM32H723ZG"},
+            "clock": {"source": "hse", "hse_hz": 25_000_000},
             "peripherals": {
                 "can": {
                     "FDCAN1": {
@@ -402,7 +406,7 @@ def test_can_manual_timing_validation_and_auto_solve(tmp_path: Path) -> None:
     cfg_550 = Stm32Config.model_validate(
         {
             "project": {"name": "bot", "mcu": "STM32H723ZG"},
-            "clock": {"sysclk_hz": 550_000_000},
+            "clock": {"source": "hse", "hse_hz": 25_000_000, "sysclk_hz": 550_000_000},
             "peripherals": {"can": {"FDCAN1": {"tx": "PD1", "rx": "PD0", "baud": 1_000_000}}},
         }
     )
@@ -434,6 +438,7 @@ def test_peripheral_irq_priorities_and_bxcan_sjw_render(tmp_path: Path) -> None:
     cfg = Stm32Config.model_validate(
         {
             "project": {"name": "prio", "mcu": "STM32H723ZG"},
+            "clock": {"source": "hse", "hse_hz": 25_000_000},
             "peripherals": {
                 "gpio": {"btn": {"pin": "PC13", "mode": "exti_falling", "irq_priority": 1}},
                 "spi": {"SPI1": {"sck": "PA5", "irq": True, "irq_priority": 2}},
@@ -511,6 +516,7 @@ def test_shared_exti_vector_and_conflicts(tmp_path: Path) -> None:
     cfg_shared = Stm32Config.model_validate(
         {
             "project": {"name": "exti", "mcu": "STM32H723ZG"},
+            "clock": {"source": "hse", "hse_hz": 25_000_000},
             "peripherals": {
                 "gpio": {
                     "btn_a": {"pin": "PA5", "mode": "exti_rising", "irq_priority": 3},
@@ -541,6 +547,7 @@ def test_shared_exti_vector_and_conflicts(tmp_path: Path) -> None:
     cfg_prio_conflict = Stm32Config.model_validate(
         {
             "project": {"name": "exti_bad", "mcu": "STM32H723ZG"},
+            "clock": {"source": "hse", "hse_hz": 25_000_000},
             "peripherals": {
                 "gpio": {
                     "btn_a": {"pin": "PA5", "mode": "exti_rising", "irq_priority": 3},
@@ -565,6 +572,7 @@ def test_shared_exti_vector_and_conflicts(tmp_path: Path) -> None:
     cfg_line_conflict = Stm32Config.model_validate(
         {
             "project": {"name": "exti_line", "mcu": "STM32H723ZG"},
+            "clock": {"source": "hse", "hse_hz": 25_000_000},
             "peripherals": {
                 "gpio": {
                     "btn_a": {"pin": "PA5", "mode": "exti_rising"},
@@ -617,6 +625,7 @@ def test_h7_adc_multichannel_and_dma_modes(tmp_path: Path) -> None:
     cfg_circ = Stm32Config.model_validate(
         {
             "project": {"name": "adc_circ", "mcu": "STM32H723VG"},
+            "clock": {"source": "hse", "hse_hz": 25_000_000},
             "peripherals": {
                 "adc": {
                     "ADC1": {
@@ -647,6 +656,7 @@ def test_h7_adc_multichannel_and_dma_modes(tmp_path: Path) -> None:
     cfg_normal = Stm32Config.model_validate(
         {
             "project": {"name": "adc_norm", "mcu": "STM32H723VG"},
+            "clock": {"source": "hse", "hse_hz": 25_000_000},
             "peripherals": {
                 "adc": {
                     "ADC1": {
@@ -687,6 +697,7 @@ def test_i2c_v2_timing_solver_and_manual_warning(tmp_path: Path) -> None:
     cfg_warn = Stm32Config.model_validate(
         {
             "project": {"name": "i2c_warn", "mcu": "STM32H723ZG"},
+            "clock": {"source": "hse", "hse_hz": 25_000_000},
             "peripherals": {
                 "i2c": {"I2C1": {"scl": "PB6", "sda": "PB7", "speed_hz": 400_000, "timing": 0x10909CEC}}
             },
@@ -765,6 +776,10 @@ def test_generate_project_incremental_and_stale_cleanup(tmp_path: Path, monkeypa
 name = "inc"
 mcu = "STM32H723VG"
 
+[clock]
+source = "hse"
+hse_hz = 25000000
+
 [hal]
 timebase = "TIM6"
 """,
@@ -835,6 +850,10 @@ timebase = "TIM6"
 name = "inc"
 mcu = "STM32H723VG"
 
+[clock]
+source = "hse"
+hse_hz = 25000000
+
 [hal]
 timebase = "SysTick"
 """,
@@ -845,3 +864,56 @@ timebase = "SysTick"
     assert not stale_conf.exists()
     assert tb_file in res3.files_removed
     assert stale_conf in res3.files_removed
+
+
+def test_hsi_without_hse_hz_and_sysclk_error_warning(tmp_path: Path) -> None:
+    chip = _make_full_h7_chip()
+    cfg_hsi = Stm32Config.model_validate(
+        {
+            "project": {"name": "hsi_demo", "mcu": "STM32H723ZG"},
+            "clock": {"source": "hsi"},
+        }
+    )
+    clk = solve_clock(chip, cfg_hsi.clock)
+    assert clk.hse_hz is None
+    assert clk.sysclk_hz == 480_000_000
+    ctx = _build_template_context(
+        config=cfg_hsi,
+        chip=chip,
+        clock=clk,
+        packs=_dummy_packs(tmp_path),
+        cmsis_macro="STM32H723xx",
+        startup_asm=tmp_path / "missing.s",
+        system_c=tmp_path / "system.c",
+        hal_sources=[],
+    )
+    cmake = _jinja_env().get_template("stm32_generated.cmake.j2").render(**ctx)
+    assert "HSE_VALUE=" not in cmake
+    assert "NoneU" not in cmake
+
+    # patch_hal_conf preserves HSE_VALUE when hse_hz is None
+    tpl = tmp_path / "stm32h7xx_hal_conf_template.h"
+    tpl.write_text("#define HAL_MODULE_ENABLED\n#define HSE_VALUE    ((uint32_t)25000000)\n", encoding="utf-8")
+    patched = patch_hal_conf(tpl, {"MODULE"}, None)
+    assert "#define HSE_VALUE    ((uint32_t)25000000)" in patched
+
+    # sysclk_hz with nonzero error triggers warning
+    cfg_err = Stm32Config.model_validate(
+        {
+            "project": {"name": "clk_err", "mcu": "STM32H723ZG"},
+            "clock": {"source": "hse", "hse_hz": 25_000_000, "sysclk_hz": 480_123_456},
+        }
+    )
+    clk_err = solve_clock(chip, cfg_err.clock)
+    assert clk_err.error_hz > 0
+    ctx_err = _build_template_context(
+        config=cfg_err,
+        chip=chip,
+        clock=clk_err,
+        packs=_dummy_packs(tmp_path),
+        cmsis_macro="STM32H723xx",
+        startup_asm=tmp_path / "missing.s",
+        system_c=tmp_path / "system.c",
+        hal_sources=[],
+    )
+    assert any("deviates from target" in w for w in ctx_err["warnings"])

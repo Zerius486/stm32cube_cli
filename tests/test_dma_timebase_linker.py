@@ -118,6 +118,7 @@ def test_h7_dma_auto_and_conflict() -> None:
     cfg = Stm32Config.model_validate(
         {
             "project": {"name": "demo", "mcu": "STM32H723VG"},
+            "clock": {"source": "hse", "hse_hz": 25_000_000},
             "peripherals": {
                 "uart": {
                     "USART1": {
@@ -140,6 +141,7 @@ def test_h7_dma_auto_and_conflict() -> None:
     conflict_cfg = Stm32Config.model_validate(
         {
             "project": {"name": "bad", "mcu": "STM32H723VG"},
+            "clock": {"source": "hse", "hse_hz": 25_000_000},
             "peripherals": {
                 "uart": {
                     "USART1": {"tx": "PA9", "rx": "PA10", "dma": {"rx": {"stream": "DMA1_Stream0"}}},
@@ -157,6 +159,7 @@ def test_f4_dma_stream_and_channel_mapping() -> None:
     cfg = Stm32Config.model_validate(
         {
             "project": {"name": "f4", "mcu": "STM32F407VG"},
+            "clock": {"source": "hse", "hse_hz": 8_000_000},
             "peripherals": {
                 "uart": {
                     "USART1": {
@@ -198,6 +201,7 @@ def test_startup_irq_casing_and_timebase_linker_render(tmp_path: Path) -> None:
     cfg = Stm32Config.model_validate(
         {
             "project": {"name": "h7", "mcu": "STM32H723VG"},
+            "clock": {"source": "hse", "hse_hz": 25_000_000},
             "hal": {"timebase": "TIM6", "timebase_irq_priority": 15, "rtos": "freertos"},
             "linker": {
                 "primary_ram": "AXISRAM",
@@ -270,6 +274,7 @@ def test_multi_flash_regions_and_overlap_error(tmp_path: Path) -> None:
     cfg = Stm32Config.model_validate(
         {
             "project": {"name": "flash_param", "mcu": "STM32H723VG"},
+            "clock": {"source": "hse", "hse_hz": 25_000_000},
             "linker": {
                 "regions": {
                     "FLASH": {"origin": 0x08000000, "size": 917504, "kind": "flash"},
@@ -301,6 +306,7 @@ def test_multi_flash_regions_and_overlap_error(tmp_path: Path) -> None:
     cfg_overlap = Stm32Config.model_validate(
         {
             "project": {"name": "flash_bad", "mcu": "STM32H723VG"},
+            "clock": {"source": "hse", "hse_hz": 25_000_000},
             "linker": {
                 "regions": {
                     "FLASH_PARAM": {"origin": 0x080E0000, "size": 131072, "kind": "flash"},

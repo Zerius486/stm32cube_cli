@@ -39,8 +39,8 @@ class ProjectConfig(_StrictModel):
 class ClockConfig(_StrictModel):
     """System clock configuration and optional manual PLL/divider overrides."""
 
-    source: Literal["hse", "hsi"] = "hse"
-    hse_hz: int = Field(default=25_000_000, gt=0)
+    source: Literal["hse", "hsi"]
+    hse_hz: int | None = Field(default=None, gt=0)
     sysclk_hz: int | None = Field(default=None, gt=0)
     pwr_supply: Literal["ldo", "smps"] = "ldo"
     pllm: int | None = Field(default=None, ge=1)
@@ -52,6 +52,15 @@ class ClockConfig(_StrictModel):
     apb1_div: int | None = Field(default=None, ge=1)
     apb2_div: int | None = Field(default=None, ge=1)
     flash_latency: int | None = Field(default=None, ge=0)
+
+    @model_validator(mode="after")
+    def _check_clock_source_freq(self) -> "ClockConfig":
+        if self.source == "hse" and self.hse_hz is None:
+            raise ValueError(
+                "clock.hse_hz is required when clock.source = 'hse' "
+                "(specify external crystal frequency in Hz, e.g. hse_hz = 25000000)"
+            )
+        return self
 
 
 class GpioPinConfig(_StrictModel):
@@ -318,7 +327,7 @@ class Stm32Config(_StrictModel):
     """Root configuration model for stm32.toml."""
 
     project: ProjectConfig
-    clock: ClockConfig = Field(default_factory=ClockConfig)
+    clock: ClockConfig
     hal: HalConfig = Field(default_factory=HalConfig)
     linker: LinkerConfig = Field(default_factory=LinkerConfig)
     peripherals: PeripheralsConfig = Field(default_factory=PeripheralsConfig)

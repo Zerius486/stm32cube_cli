@@ -37,7 +37,9 @@ target_include_directories(stm32_bsp PUBLIC
 target_compile_definitions(stm32_bsp PUBLIC
     USE_HAL_DRIVER
     {{ cmsis_device_macro }}
+{% if hse_hz %}
     HSE_VALUE={{ hse_hz }}U
+{% endif %}
 {% for d in extra_defines %}
     {{ d }}
 {% endfor %}

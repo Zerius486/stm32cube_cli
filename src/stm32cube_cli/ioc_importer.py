@@ -157,7 +157,8 @@ def render_stm32_toml(cfg: Stm32Config) -> str:
 
     lines.append("[clock]")
     lines.append(f"source = {_toml_str(cfg.clock.source)}")
-    lines.append(f"hse_hz = {cfg.clock.hse_hz}")
+    if cfg.clock.hse_hz is not None:
+        lines.append(f"hse_hz = {cfg.clock.hse_hz}")
     if cfg.clock.sysclk_hz is not None:
         lines.append(f"sysclk_hz = {cfg.clock.sysclk_hz}")
     lines.append(f"pwr_supply = {_toml_str(cfg.clock.pwr_supply)}")
@@ -426,7 +427,17 @@ def import_ioc(ioc_path: Path, chip_override: ChipInfo | None = None) -> IocImpo
     # Clock
     pll_src = props.get("RCC.PLLSourceVirtual", "")
     clock_source = "hsi" if "HSI" in pll_src.upper() else "hse"
-    hse_hz = _eval_int(props.get("RCC.HSE_VALUE"), 25_000_000)
+    if clock_source == "hsi":
+        hse_hz: int | None = None
+    else:
+        raw_hse = props.get("RCC.HSE_VALUE")
+        if raw_hse is None or not raw_hse.strip():
+            hse_hz = 25_000_000
+            warnings.append(
+                "RCC.HSE_VALUE missing in .ioc; defaulted hse_hz = 25000000 Hz — verify against your hardware schematic."
+            )
+        else:
+            hse_hz = _eval_int(raw_hse, 25_000_000)
     sysclk_hz = _eval_int(props.get("RCC.SYSCLKFreq_VALUE") or props.get("RCC.CpuClockFreq_Value"), 0) or None
     clock_cfg = ClockConfig(source=clock_source, hse_hz=hse_hz, sysclk_hz=sysclk_hz)
 

@@ -12,7 +12,7 @@ from stm32cube_cli.config import ClockConfig
 class ClockSolution:
     series: str
     source: str  # "hse" | "hsi"
-    hse_hz: int
+    hse_hz: int | None
     input_hz: int
     sysclk_hz: int
     hclk_hz: int
@@ -64,7 +64,12 @@ def _default_target_sysclk(chip: ChipInfo) -> int:
 
 
 def _solve_h7(chip: ChipInfo, cfg: ClockConfig) -> ClockSolution:
-    input_hz = cfg.hse_hz if cfg.source == "hse" else 64_000_000
+    if cfg.source == "hse":
+        if cfg.hse_hz is None:
+            raise ValueError("clock.hse_hz is required when clock.source = 'hse'")
+        input_hz = cfg.hse_hz
+    else:
+        input_hz = 64_000_000
     target = cfg.sysclk_hz or _default_target_sysclk(chip)
     is_h72x_73x = any(chip.name.upper().startswith(p) for p in ("STM32H72", "STM32H73"))
     max_vco = 960_000_000
@@ -173,7 +178,12 @@ def _solve_h7(chip: ChipInfo, cfg: ClockConfig) -> ClockSolution:
 
 
 def _solve_f4(chip: ChipInfo, cfg: ClockConfig) -> ClockSolution:
-    input_hz = cfg.hse_hz if cfg.source == "hse" else 16_000_000
+    if cfg.source == "hse":
+        if cfg.hse_hz is None:
+            raise ValueError("clock.hse_hz is required when clock.source = 'hse'")
+        input_hz = cfg.hse_hz
+    else:
+        input_hz = 16_000_000
     target = cfg.sysclk_hz or _default_target_sysclk(chip)
     max_sysclk = _default_target_sysclk(chip)
     max_apb1 = 45_000_000 if max_sysclk >= 180_000_000 else 42_000_000
@@ -252,7 +262,12 @@ def _solve_f4(chip: ChipInfo, cfg: ClockConfig) -> ClockSolution:
 
 
 def _solve_g4(chip: ChipInfo, cfg: ClockConfig) -> ClockSolution:
-    input_hz = cfg.hse_hz if cfg.source == "hse" else 16_000_000
+    if cfg.source == "hse":
+        if cfg.hse_hz is None:
+            raise ValueError("clock.hse_hz is required when clock.source = 'hse'")
+        input_hz = cfg.hse_hz
+    else:
+        input_hz = 16_000_000
     target = cfg.sysclk_hz or _default_target_sysclk(chip)
     best: tuple[int, int, int, int, int, int] | None = None
 
@@ -337,6 +352,8 @@ def _solve_f1(chip: ChipInfo, cfg: ClockConfig) -> ClockSolution:
     else:
         target = min(cfg.sysclk_hz or 72_000_000, 72_000_000)
         prediv_options = [1, 2]
+        if cfg.hse_hz is None:
+            raise ValueError("clock.hse_hz is required when clock.source = 'hse'")
         base_hz = cfg.hse_hz
 
     best: tuple[int, int, int, int] | None = None

@@ -53,6 +53,10 @@ def test_invalid_pin_rejected(tmp_path: Path) -> None:
 name = "bad"
 mcu = "STM32F407VG"
 
+[clock]
+source = "hse"
+hse_hz = 8000000
+
 [peripherals.gpio.led]
 pin = "PZ99"
 """,
@@ -70,6 +74,9 @@ def test_extra_keys_forbidden(tmp_path: Path) -> None:
 name = "bad"
 mcu = "STM32F407VG"
 unknown_key = 123
+
+[clock]
+source = "hsi"
 """,
         encoding="utf-8",
     )
@@ -83,6 +90,7 @@ def test_peripheral_irq_priority_defaults_and_bounds() -> None:
     cfg = Stm32Config.model_validate(
         {
             "project": {"name": "prio_demo", "mcu": "STM32H723ZG"},
+            "clock": {"source": "hse", "hse_hz": 25_000_000},
             "peripherals": {
                 "gpio": {"btn": {"pin": "PC13", "mode": "exti_falling"}},
                 "spi": {"SPI1": {"sck": "PA5"}},
@@ -101,6 +109,7 @@ def test_peripheral_irq_priority_defaults_and_bounds() -> None:
     cfg_custom = Stm32Config.model_validate(
         {
             "project": {"name": "prio_custom", "mcu": "STM32H723ZG"},
+            "clock": {"source": "hse", "hse_hz": 25_000_000},
             "peripherals": {
                 "gpio": {"btn": {"pin": "PC13", "mode": "exti_falling", "irq_priority": 0}},
                 "spi": {"SPI1": {"sck": "PA5", "irq_priority": 2}},
@@ -133,6 +142,31 @@ def test_peripheral_irq_priority_defaults_and_bounds() -> None:
             Stm32Config.model_validate(
                 {
                     "project": {"name": "bad_prio", "mcu": "STM32H723ZG"},
+                    "clock": {"source": "hse", "hse_hz": 25_000_000},
                     "peripherals": {section: payload},
                 }
             )
+
+
+def test_clock_required_and_hse_validation(tmp_path: Path) -> None:
+    missing_clock = tmp_path / "missing_clock.toml"
+    missing_clock.write_text('[project]\nname = "no_clk"\nmcu = "STM32H723VG"\n', encoding="utf-8")
+    with pytest.raises(ValidationError, match="clock"):
+        load_config(missing_clock)
+
+    hse_no_hz = tmp_path / "hse_no_hz.toml"
+    hse_no_hz.write_text(
+        '[project]\nname = "hse"\nmcu = "STM32H723VG"\n\n[clock]\nsource = "hse"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValidationError, match="clock.hse_hz is required"):
+        load_config(hse_no_hz)
+
+    hsi_ok = tmp_path / "hsi_ok.toml"
+    hsi_ok.write_text(
+        '[project]\nname = "hsi"\nmcu = "STM32H723VG"\n\n[clock]\nsource = "hsi"\n',
+        encoding="utf-8",
+    )
+    cfg = load_config(hsi_ok)
+    assert cfg.clock.source == "hsi"
+    assert cfg.clock.hse_hz is None
