@@ -18,6 +18,7 @@ from rich.progress import BarColumn, DownloadColumn, Progress, TextColumn, Trans
 from rich.table import Table
 
 from stm32cube_cli import __version__
+from stm32cube_cli.boards import get_board_preset, list_board_presets
 from stm32cube_cli.builder import BuildResult, clean_project, find_elf_artifact, run_build, update_size_history
 from stm32cube_cli.chip_db import get_chip_info, search_chips
 from stm32cube_cli.config import (
@@ -74,10 +75,12 @@ app = typer.Typer(
 )
 
 chip_app = typer.Typer(help="Query STM32 chip metadata, memory map, and pin alternate functions.")
+board_app = typer.Typer(help="List built-in STM32 development board presets.")
 pack_app = typer.Typer(help="Manage cached ST HAL and CMSIS packs.")
 probe_app = typer.Typer(help="List connected SWD probes, DFU devices, and serial ports.")
 
 app.add_typer(chip_app, name="chip")
+app.add_typer(board_app, name="board")
 app.add_typer(pack_app, name="pack")
 app.add_typer(probe_app, name="probe")
 
@@ -195,28 +198,58 @@ def main_callback(
         raise typer.Exit()
 
 
+def _resolve_mcu_arg(mcu: Optional[str], project_dir: Optional[Path]) -> str:
+    if mcu:
+        return mcu
+    _, cfg = _project_context(project_dir)
+    if cfg is not None:
+        return cfg.project.mcu
+    _fail("MCU not specified and no stm32.toml found in current/parent directories.")
+    raise AssertionError("unreachable")
+
+
 @app.command()
-def doctor() -> None:
+def doctor(
+    json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON output."),
+) -> None:
     """Check toolchain, build tools, and flasher backends on PATH."""
     checks = check_environment()
+    missing_required = any((not c.found or not c.healthy) and c.category == "required" for c in checks)
+    if json_output:
+        payload = {
+            "cache_dir": str(get_cache_dir()),
+            "ok": not missing_required,
+            "tools": [
+                {
+                    "name": c.name,
+                    "category": c.category,
+                    "found": c.found,
+                    "healthy": c.healthy,
+                    "path": c.path,
+                    "version": c.version,
+                    "hint": c.hint,
+                }
+                for c in checks
+            ],
+        }
+        print(json.dumps(payload, indent=2))
+        if missing_required:
+            raise typer.Exit(code=1)
+        return
+
     table = Table(title="stm32cube_cli Environment Check")
     table.add_column("Tool", style="bold")
     table.add_column("Level")
     table.add_column("Status")
     table.add_column("Version / Path")
 
-    missing_required = False
     for c in checks:
         if c.found and not c.healthy:
             status = "[red]BROKEN[/red]"
-            if c.category == "required":
-                missing_required = True
         elif c.found:
             status = "[green]OK[/green]"
         else:
             status = "[red]MISSING[/red]" if c.category == "required" else "[dim]not found[/dim]"
-            if c.category == "required":
-                missing_required = True
         info = (
             f"{rich_escape(c.version)}\n[dim]{rich_escape(str(c.path))}[/dim]"
             if c.found
@@ -249,42 +282,63 @@ def doctor() -> None:
 @app.command()
 def init(
     directory: Path = typer.Argument(Path("."), help="Target project directory."),
-    mcu: str = typer.Option(..., "--mcu", "-m", help="Target STM32 MCU (e.g. STM32H723ZG, STM32F407VG)."),
+    board: Optional[str] = typer.Option(None, "--board", "-b", help="Board preset ID (see `stm32 board list`)."),
+    mcu: Optional[str] = typer.Option(None, "--mcu", "-m", help="Target STM32 MCU (required unless --board is set)."),
     name: Optional[str] = typer.Option(None, "--name", "-n", help="Project name (defaults to directory name)."),
-    clock_source: str = typer.Option(..., "--clock", help="Clock source: hse or hsi."),
+    clock_source: Optional[str] = typer.Option(None, "--clock", help="Clock source: hse or hsi (required unless --board is set)."),
     hse_hz: Optional[int] = typer.Option(None, "--hse", help="External crystal frequency in Hz (required when --clock hse)."),
     sysclk_hz: Optional[int] = typer.Option(None, "--sysclk", help="Target SYSCLK frequency in Hz."),
     cpp: bool = typer.Option(False, "--cpp", help="Enable C++ support (src/main.cpp)."),
+    offline: bool = typer.Option(False, "--offline", help="Use cached chip metadata only (no network)."),
     force: bool = typer.Option(False, "--force", "-f", help="Overwrite existing scaffold files."),
 ) -> None:
     """Initialize a new zero-Cube STM32 project with stm32.toml and CMake."""
     target = directory.resolve()
     proj_name = name or target.name
+    preset = None
+    if board:
+        try:
+            preset = get_board_preset(board)
+        except Exception as exc:
+            _fail(str(exc))
+    eff_mcu = mcu or (preset.mcu if preset else None)
+    eff_clock = clock_source or (preset.clock_source if preset else None)
+    eff_hse = hse_hz if hse_hz is not None else (preset.hse_hz if preset and eff_clock == "hse" else None)
+    eff_sysclk = sysclk_hz if sysclk_hz is not None else (preset.sysclk_hz if preset else None)
+    if not eff_mcu:
+        _fail("Missing required option `--mcu` (or pass `--board <PRESET>`).")
+        raise AssertionError("unreachable")
+    if not eff_clock:
+        _fail("Missing required option `--clock` (hse or hsi; or pass `--board <PRESET>`).")
+        raise AssertionError("unreachable")
     try:
         written = init_project(
             target_dir=target,
             name=proj_name,
-            mcu=mcu,
-            clock_source=clock_source,
-            hse_hz=hse_hz,
-            sysclk_hz=sysclk_hz,
+            mcu=eff_mcu,
+            clock_source=eff_clock,
+            hse_hz=eff_hse,
+            sysclk_hz=eff_sysclk,
             cpp=cpp,
             force=force,
+            offline=offline,
+            board=preset,
         )
     except Exception as exc:
         _fail(str(exc))
 
-    console.print(f"[green]Initialized STM32 project[/green] [bold]{proj_name}[/bold] ({mcu.upper()}) in {target}")
+    label = f"{eff_mcu.upper()} / {preset.id}" if preset else eff_mcu.upper()
+    console.print(f"[green]Initialized STM32 project[/green] [bold]{proj_name}[/bold] ({label}) in {target}")
     for path in written:
         console.print(f"  + {path.relative_to(target)}")
-    console.print("\nNext steps:\n  1. Edit `stm32.toml` to configure clocks/peripherals\n  2. Run `stm32 gen && stm32 build`")
+    console.print("\nNext steps:\n  1. Edit `stm32.toml` to configure clocks/peripherals\n  2. Run `stm32 build`")
 
 
-def _run_gen(project_dir: Optional[Path], refresh_packs: bool) -> None:
+def _run_gen(project_dir: Optional[Path], refresh_packs: bool, offline: bool = False) -> None:
     root = (project_dir or find_project_root()).resolve()
     try:
         with console.status("Generating BSP and resolving packs..."):
-            res = generate_project(root, refresh_packs=refresh_packs)
+            res = generate_project(root, refresh_packs=refresh_packs, offline=offline)
     except Exception as exc:
         _fail(_format_config_error(exc))
 
@@ -314,15 +368,47 @@ def _run_gen(project_dir: Optional[Path], refresh_packs: bool) -> None:
 @app.command()
 def check(
     project_dir: Optional[Path] = typer.Option(None, "--dir", "-C", help="Project directory."),
+    offline: bool = typer.Option(False, "--offline", help="Use cached chip metadata only."),
+    json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON output."),
 ) -> None:
     """Validate stm32.toml and print peripheral timing, NVIC priority, and DMA summaries without writing files."""
     root = (project_dir or find_project_root()).resolve()
     try:
-        res = check_project(root)
+        res = check_project(root, offline=offline)
     except Exception as exc:
         _fail(_format_config_error(exc))
 
     clk = res.clock
+    if json_output:
+        payload = {
+            "mcu": res.chip.name,
+            "series": res.chip.series,
+            "clock": {
+                "source": clk.source,
+                "hse_hz": clk.hse_hz,
+                "sysclk_hz": clk.sysclk_hz,
+                "hclk_hz": clk.hclk_hz,
+                "pclk1_hz": clk.pclk1_hz,
+                "pclk2_hz": clk.pclk2_hz,
+                "error_hz": clk.error_hz,
+                "is_fallback_hsi": clk.is_fallback_hsi,
+            },
+            "peripherals": [
+                {"instance": inst, "type": kind, "detail": detail}
+                for inst, kind, detail in res.periph_summary
+            ],
+            "nvic": [
+                {"priority": prio, "irqn": irqn, "owner": owner}
+                for prio, irqn, owner in res.nvic_summary
+            ],
+            "dma": [
+                {"stream": stream, "owner": owner, "mode": mode, "width": width, "irq_priority": prio}
+                for stream, owner, mode, width, prio in res.dma_summary
+            ],
+            "warnings": res.warnings,
+        }
+        print(json.dumps(payload, indent=2))
+        return
     console.print(f"[green]Check passed[/green] for [bold]{res.chip.name}[/bold]")
     console.print(
         f"  Clock: SYSCLK={clk.sysclk_hz/1e6:.2f} MHz | HCLK={clk.hclk_hz/1e6:.2f} MHz | "
@@ -368,18 +454,20 @@ def check(
 def gen(
     project_dir: Optional[Path] = typer.Option(None, "--dir", "-C", help="Project directory."),
     refresh_packs: bool = typer.Option(False, "--refresh-packs", help="Re-download HAL/CMSIS packs."),
+    offline: bool = typer.Option(False, "--offline", help="Use cached metadata and packs only."),
 ) -> None:
     """Generate HAL config, linker script, peripheral init C code, and CMake rules into generated/."""
-    _run_gen(project_dir, refresh_packs)
+    _run_gen(project_dir, refresh_packs, offline=offline)
 
 
 @app.command(name="generate", hidden=True)
 def generate_alias(
     project_dir: Optional[Path] = typer.Option(None, "--dir", "-C", help="Project directory."),
     refresh_packs: bool = typer.Option(False, "--refresh-packs", help="Re-download HAL/CMSIS packs."),
+    offline: bool = typer.Option(False, "--offline", help="Use cached metadata and packs only."),
 ) -> None:
     """Alias for `gen`."""
-    _run_gen(project_dir, refresh_packs)
+    _run_gen(project_dir, refresh_packs, offline=offline)
 
 
 @app.command(name="schema")
@@ -457,13 +545,14 @@ def build(
     gen_first: bool = typer.Option(False, "--gen", "-g", help="Force running `stm32 gen` before building."),
     no_gen: bool = typer.Option(False, "--no-gen", help="Skip automatic regeneration check before building."),
     jobs: Optional[int] = typer.Option(None, "--jobs", "-j", help="Parallel build jobs."),
+    offline: bool = typer.Option(False, "--offline", help="Use cached metadata and packs only."),
     project_dir: Optional[Path] = typer.Option(None, "--dir", "-C", help="Project directory."),
 ) -> None:
     """Configure and build firmware with CMake + Ninja."""
     root = (project_dir or find_project_root()).resolve()
     chosen_preset = "Release" if release else preset
     try:
-        res = run_build(root, preset=chosen_preset, clean=clean, jobs=jobs, run_gen=gen_first, no_gen=no_gen)
+        res = run_build(root, preset=chosen_preset, clean=clean, jobs=jobs, run_gen=gen_first, no_gen=no_gen, offline=offline)
     except Exception as exc:
         _fail(_format_config_error(exc))
 
@@ -512,6 +601,7 @@ def run(
     timestamp: bool = typer.Option(False, "--timestamp", "-t", help="Prefix monitor lines with timestamps."),
     log_file: Optional[Path] = typer.Option(None, "--log", help="Append monitor output to a log file."),
     decode: bool = typer.Option(False, "--decode", help="Annotate 0x08xxxxxx Flash addresses via addr2line."),
+    offline: bool = typer.Option(False, "--offline", help="Use cached metadata and packs only."),
     project_dir: Optional[Path] = typer.Option(None, "--dir", "-C", help="Project directory."),
 ) -> None:
     """Build, flash, and monitor firmware in one command (use --rtt for probe-rs RTT)."""
@@ -519,7 +609,7 @@ def run(
     chosen_preset = "Release" if release else preset
     effective_preset = chosen_preset or (cfg.build.preset if cfg else "Debug")
     try:
-        build_res = run_build(root, preset=effective_preset, clean=clean_first, jobs=jobs, no_gen=no_gen)
+        build_res = run_build(root, preset=effective_preset, clean=clean_first, jobs=jobs, no_gen=no_gen, offline=offline)
     except Exception as exc:
         _fail(_format_config_error(exc))
     console.print(f"[green]Build succeeded[/green] ({build_res.preset}): {build_res.elf_path}")
@@ -593,6 +683,7 @@ def size(
     elf: Optional[Path] = typer.Option(None, "--elf", help="Explicit path to .elf file."),
     top: int = typer.Option(10, "--top", "-t", help="Show top N largest symbols (0 to hide)."),
     by_file: bool = typer.Option(False, "--by-file", help="Aggregate sizes by object file from .map."),
+    json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON output."),
     project_dir: Optional[Path] = typer.Option(None, "--dir", "-C", help="Project directory."),
 ) -> None:
     """Show Flash/RAM memory usage bars and top symbol sizes."""
@@ -603,6 +694,30 @@ def size(
         report = analyze_elf_size(root, elf_path, top_n=top, by_file=by_file)
     except Exception as exc:
         _fail(str(exc))
+
+    if json_output:
+        payload = {
+            "elf_path": str(report.elf_path),
+            "regions": [
+                {
+                    "name": r.name,
+                    "kind": r.kind,
+                    "origin": r.origin,
+                    "used_bytes": r.used_bytes,
+                    "total_bytes": r.total_bytes,
+                    "free_bytes": r.free_bytes,
+                    "percent": round(r.percent, 2),
+                }
+                for r in report.regions
+            ],
+            "top_symbols": [
+                {"name": sym.name, "size": sym.size, "type": sym.sym_type}
+                for sym in report.top_symbols
+            ],
+            "object_totals": [{"object": obj, "size": sz} for obj, sz in report.object_totals],
+        }
+        print(json.dumps(payload, indent=2))
+        return
 
     mem_table = Table(title=f"Memory Usage: {report.elf_path.name}")
     mem_table.add_column("Region", style="bold")
@@ -893,15 +1008,40 @@ def debug(
 
 @chip_app.command("info")
 def chip_info(
-    mcu: str = typer.Argument(..., help="MCU name (e.g. STM32H723ZG, STM32F407VG)."),
+    mcu: Optional[str] = typer.Argument(None, help="MCU name (defaults to stm32.toml project.mcu)."),
     refresh: bool = typer.Option(False, "--refresh", help="Refresh cached metadata."),
+    offline: bool = typer.Option(False, "--offline", help="Use cached metadata only."),
+    json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON output."),
+    project_dir: Optional[Path] = typer.Option(None, "--dir", "-C", help="Project directory."),
 ) -> None:
     """Display chip core, memory regions, and peripheral summary."""
+    target_mcu = _resolve_mcu_arg(mcu, project_dir)
     try:
-        with console.status(f"Fetching chip metadata for {mcu}..."):
-            info = get_chip_info(mcu, refresh=refresh)
+        if json_output:
+            info = get_chip_info(target_mcu, refresh=refresh, offline=offline)
+        else:
+            with console.status(f"Fetching chip metadata for {target_mcu}..."):
+                info = get_chip_info(target_mcu, refresh=refresh, offline=offline)
     except Exception as exc:
         _fail(str(exc))
+
+    if json_output:
+        payload = {
+            "name": info.name,
+            "family": info.family,
+            "series": info.series,
+            "line": info.line,
+            "core": info.core_name,
+            "gcc_cpu_flags": info.gcc_cpu_flags,
+            "packages": info.packages,
+            "memory_regions": [
+                {"name": m.name, "kind": m.kind, "origin": m.address, "size": m.size}
+                for m in info.memory_regions
+            ],
+            "peripherals": sorted(info.peripherals.keys()),
+        }
+        print(json.dumps(payload, indent=2))
+        return
 
     console.print(f"[bold]{info.name}[/bold] | Family: {info.family} | Line: {info.line} | Core: {info.core_name}")
     console.print(f"GCC flags: [cyan]{' '.join(info.gcc_cpu_flags)}[/cyan]")
@@ -921,22 +1061,90 @@ def chip_info(
 
 @chip_app.command("pins")
 def chip_pins(
-    mcu: str = typer.Argument(..., help="MCU name (e.g. STM32H723ZG)."),
-    periph: str = typer.Argument(..., help="Peripheral name (e.g. USART1, SPI2, FDCAN1, TIM2)."),
+    arg1: str = typer.Argument(..., help="<PERIPH> (inside project) or <MCU>."),
+    arg2: Optional[str] = typer.Argument(None, help="<PERIPH> when <MCU> is passed explicitly."),
+    offline: bool = typer.Option(False, "--offline", help="Use cached metadata only."),
+    json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON output."),
+    project_dir: Optional[Path] = typer.Option(None, "--dir", "-C", help="Project directory."),
 ) -> None:
     """List pin mux & alternate-function options for a peripheral."""
+    if arg2 is None:
+        mcu = _resolve_mcu_arg(None, project_dir)
+        periph = arg1
+    else:
+        mcu, periph = arg1, arg2
     try:
-        info = get_chip_info(mcu)
+        info = get_chip_info(mcu, offline=offline)
         p = info.get_peripheral(periph)
     except Exception as exc:
         _fail(str(exc))
+
+    rows = sorted(p.pins, key=lambda o: (o.signal, o.pin))
+    if json_output:
+        print(
+            json.dumps(
+                {
+                    "mcu": info.name,
+                    "peripheral": p.name,
+                    "pins": [{"signal": o.signal, "pin": o.pin, "af": o.af} for o in rows],
+                },
+                indent=2,
+            )
+        )
+        return
 
     table = Table(title=f"{info.name} — {p.name} Pin Mux")
     table.add_column("Signal", style="bold")
     table.add_column("Pin", style="cyan")
     table.add_column("AF")
-    for opt in sorted(p.pins, key=lambda o: (o.signal, o.pin)):
+    for opt in rows:
         table.add_row(opt.signal, opt.pin, f"AF{opt.af}" if opt.af is not None else "-")
+    console.print(table)
+
+
+@chip_app.command("pin")
+def chip_pin(
+    arg1: str = typer.Argument(..., help="<PIN> (inside project) or <MCU>."),
+    arg2: Optional[str] = typer.Argument(None, help="<PIN> when <MCU> is passed explicitly."),
+    offline: bool = typer.Option(False, "--offline", help="Use cached metadata only."),
+    json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON output."),
+    project_dir: Optional[Path] = typer.Option(None, "--dir", "-C", help="Project directory."),
+) -> None:
+    """Reverse-lookup peripherals and AF numbers supported by a pin."""
+    if arg2 is None:
+        mcu = _resolve_mcu_arg(None, project_dir)
+        pin = arg1
+    else:
+        mcu, pin = arg1, arg2
+    try:
+        info = get_chip_info(mcu, offline=offline)
+        matches = info.find_pin_functions(pin)
+    except Exception as exc:
+        _fail(str(exc))
+
+    pin_up = pin.strip().upper()
+    if json_output:
+        print(
+            json.dumps(
+                {
+                    "mcu": info.name,
+                    "pin": pin_up,
+                    "functions": [{"peripheral": pname, "signal": sig, "af": af} for pname, sig, af in matches],
+                },
+                indent=2,
+            )
+        )
+        return
+
+    if not matches:
+        console.print(f"No alternate functions found for {pin_up} on {info.name}.")
+        return
+    table = Table(title=f"{info.name} — {pin_up} Alternate Functions")
+    table.add_column("Peripheral", style="bold")
+    table.add_column("Signal")
+    table.add_column("AF", style="cyan")
+    for pname, sig, af in matches:
+        table.add_row(pname, sig, f"AF{af}" if af is not None else "-")
     console.print(table)
 
 
@@ -944,13 +1152,22 @@ def chip_pins(
 def chip_search(
     query: str = typer.Argument(..., help="Substring to match (e.g. H723, F407, G431)."),
     refresh: bool = typer.Option(False, "--refresh", help="Refresh chip index."),
+    offline: bool = typer.Option(False, "--offline", help="Use cached index only."),
+    json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON output."),
 ) -> None:
     """Search supported STM32 chip IDs."""
     try:
-        with console.status(f"Searching chips for '{query}'..."):
-            matches = search_chips(query, refresh=refresh)
+        if json_output:
+            matches = search_chips(query, refresh=refresh, offline=offline)
+        else:
+            with console.status(f"Searching chips for '{query}'..."):
+                matches = search_chips(query, refresh=refresh, offline=offline)
     except Exception as exc:
         _fail(str(exc))
+
+    if json_output:
+        print(json.dumps({"query": query, "matches": matches}, indent=2))
+        return
 
     if not matches:
         console.print(f"No chips matching '{query}'.")
@@ -959,6 +1176,46 @@ def chip_search(
         console.print(item)
     if len(matches) > 80:
         console.print(f"[dim]... and {len(matches) - 80} more[/dim]")
+
+
+@board_app.command("list")
+def board_list(
+    json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON output."),
+) -> None:
+    """List built-in STM32 development board presets."""
+    presets = list_board_presets()
+    if json_output:
+        print(
+            json.dumps(
+                [
+                    {
+                        "id": b.id,
+                        "mcu": b.mcu,
+                        "clock_source": b.clock_source,
+                        "hse_hz": b.hse_hz,
+                        "sysclk_hz": b.sysclk_hz,
+                        "led_pin": b.led_pin,
+                        "console_uart": b.console_uart,
+                        "console_tx": b.console_tx,
+                        "console_rx": b.console_rx,
+                        "description": b.description,
+                    }
+                    for b in presets
+                ],
+                indent=2,
+            )
+        )
+        return
+
+    table = Table(title="Built-in Board Presets")
+    table.add_column("ID", style="bold cyan")
+    table.add_column("MCU")
+    table.add_column("Clock")
+    table.add_column("LED / Console")
+    for b in presets:
+        clk_s = f"HSE {b.hse_hz // 1_000_000} MHz" if b.clock_source == "hse" and b.hse_hz else b.clock_source.upper()
+        table.add_row(b.id, b.mcu, clk_s, f"{b.led_pin} / {b.console_uart} ({b.console_tx},{b.console_rx})")
+    console.print(table)
 
 
 @pack_app.command("list")
@@ -1009,6 +1266,7 @@ def pack_fetch(
 def pack_lock(
     project_dir: Optional[Path] = typer.Option(None, "--dir", "-C", help="Project directory."),
     refresh: bool = typer.Option(False, "--refresh", help="Re-resolve and update stm32.lock."),
+    offline: bool = typer.Option(False, "--offline", help="Use cached metadata and packs only."),
 ) -> None:
     """Resolve and write stm32.lock for reproducible HAL/CMSIS pack versions."""
     root = (project_dir or find_project_root()).resolve()
@@ -1017,7 +1275,7 @@ def pack_lock(
         _fail(f"Missing stm32.toml in {root}")
     try:
         cfg = load_config(toml_path)
-        info = get_chip_info(cfg.project.mcu)
+        info = get_chip_info(cfg.project.mcu, offline=offline)
         lock = None if refresh else load_pack_lock(root)
         if lock is not None and lock.series != info.series:
             lock = None
@@ -1028,6 +1286,7 @@ def pack_lock(
                 cmsis_version=cfg.project.cmsis_version or (lock.cmsis_core if lock else None),
                 cmsis_device_version=cfg.project.cmsis_device_version or (lock.cmsis_device if lock else None),
                 refresh=refresh,
+                offline=offline,
             )
         lock_path, updated = write_pack_lock(root, packs)
     except Exception as exc:
@@ -1049,9 +1308,23 @@ def pack_clean(
 
 
 @probe_app.command("list")
-def probe_list() -> None:
+def probe_list(
+    json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON output."),
+) -> None:
     """List connected SWD probes, DFU devices, and serial ports."""
     summary = list_probes()
+    if json_output:
+        print(
+            json.dumps(
+                {
+                    "swd_probes": summary.swd_probes,
+                    "dfu_devices": summary.dfu_devices,
+                    "serial_ports": [{"device": d, "description": desc} for d, desc in summary.serial_ports],
+                },
+                indent=2,
+            )
+        )
+        return
     console.print("[bold]SWD Probes:[/bold]")
     if summary.swd_probes:
         for line in summary.swd_probes:

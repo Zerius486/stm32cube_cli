@@ -194,6 +194,7 @@ def run_build(
     jobs: int | None = None,
     run_gen: bool = False,
     no_gen: bool = False,
+    offline: bool = False,
 ) -> BuildResult:
     """Configure (if needed) and build an STM32 CMake project with Ninja."""
     project_root = project_root.resolve()
@@ -202,7 +203,7 @@ def run_build(
     effective_preset = preset or (cfg.build.preset if cfg else "Debug")
 
     if toml_path.is_file() and (run_gen or (not no_gen and needs_regeneration(project_root))):
-        generate_project(project_root)
+        generate_project(project_root, offline=offline)
 
     has_presets = (project_root / "CMakePresets.json").is_file()
     build_dir = _resolve_preset_binary_dir(project_root, effective_preset)

@@ -476,6 +476,8 @@ def init_project(
     sysclk_hz: int | None = None,
     cpp: bool = False,
     force: bool = False,
+    offline: bool = False,
+    board: Any = None,
 ) -> list[Path]:
     """Scaffold a new STM32 project directory with stm32.toml, CMake, clangd, and src/main.c."""
     src = clock_source.strip().lower()
@@ -491,7 +493,7 @@ def init_project(
     target_dir.mkdir(parents=True, exist_ok=True)
 
     # Verify MCU exists in chip_db upfront
-    chip = get_chip_info_safe(mcu)
+    chip = get_chip_info_safe(mcu, offline=offline)
 
     ctx = {
         "name": name,
@@ -503,6 +505,7 @@ def init_project(
         "hse_hz": hse_hz,
         "sysclk_hz": sysclk_hz,
         "default_sysclk_hz": _default_target_sysclk(chip),
+        "board": board,
     }
 
     files_spec = [
@@ -528,20 +531,20 @@ def init_project(
     return written
 
 
-def get_chip_info_safe(mcu: str) -> ChipInfo:
+def get_chip_info_safe(mcu: str, offline: bool = False) -> ChipInfo:
     from stm32cube_cli.chip_db import get_chip_info
 
-    return get_chip_info(mcu)
+    return get_chip_info(mcu, offline=offline)
 
 
-def check_project(project_root: Path) -> CheckResult:
+def check_project(project_root: Path, offline: bool = False) -> CheckResult:
     """Validate stm32.toml (pins, clock, CAN/I2C timing, DMA, NVIC, linker) without writing files or fetching packs."""
     toml_path = project_root / "stm32.toml"
     if not toml_path.is_file():
         raise FileNotFoundError(f"Missing stm32.toml in {project_root}")
 
     config = load_config(toml_path)
-    chip = get_chip_info_safe(config.project.mcu)
+    chip = get_chip_info_safe(config.project.mcu, offline=offline)
     validate_pins(chip, config)
     clock = solve_clock(chip, config.clock)
     ctx = _build_template_context(config=config, chip=chip, clock=clock)
@@ -558,6 +561,7 @@ def check_project(project_root: Path) -> CheckResult:
 def generate_project(
     project_root: Path,
     refresh_packs: bool = False,
+    offline: bool = False,
 ) -> GenerateResult:
     """Generate all BSP, HAL conf, linker script, and CMake files into generated/."""
     toml_path = project_root / "stm32.toml"
@@ -565,7 +569,7 @@ def generate_project(
         raise FileNotFoundError(f"Missing stm32.toml in {project_root}")
 
     config = load_config(toml_path)
-    chip = get_chip_info_safe(config.project.mcu)
+    chip = get_chip_info_safe(config.project.mcu, offline=offline)
     validate_pins(chip, config)
 
     clock = solve_clock(chip, config.clock)
@@ -578,6 +582,7 @@ def generate_project(
         cmsis_version=config.project.cmsis_version or (lock.cmsis_core if lock else None),
         cmsis_device_version=config.project.cmsis_device_version or (lock.cmsis_device if lock else None),
         refresh=refresh_packs,
+        offline=offline,
     )
     write_pack_lock(project_root, packs)
     cmsis_macro, startup_asm, system_c = resolve_device_files(packs, chip.name)

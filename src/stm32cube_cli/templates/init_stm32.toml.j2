@@ -19,6 +19,20 @@ sysclk_hz = {{ sysclk_hz }}
 # sysclk_hz = {{ default_sysclk_hz }}
 {% endif %}
 
+{% if board %}
+[console]
+target = "{{ board.console_uart }}"
+
+[peripherals.gpio.led]
+pin = "{{ board.led_pin }}"
+mode = "output_pp"
+initial = "{{ board.led_initial }}"
+
+[peripherals.uart.{{ board.console_uart }}]
+baud = {{ board.console_baud }}
+tx = "{{ board.console_tx }}"
+rx = "{{ board.console_rx }}"
+{% else %}
 # Example GPIO & peripheral sections:
 # [peripherals.gpio.led]
 # pin = "PA5"
@@ -32,3 +46,4 @@ sysclk_hz = {{ sysclk_hz }}
 #
 # [console]
 # target = "USART1"
+{% endif %}

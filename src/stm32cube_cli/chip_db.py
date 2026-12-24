@@ -10,7 +10,7 @@ from typing import Any
 import httpx
 
 from stm32cube_cli.config import DmaChannelConfig, Stm32Config
-from stm32cube_cli.paths import get_chips_cache_dir, get_index_cache_dir
+from stm32cube_cli.paths import get_chips_cache_dir, get_index_cache_dir, is_offline_mode, rewrite_github_url
 
 STM32_DATA_CHIP_URL = "https://raw.githubusercontent.com/embassy-rs/stm32-data-generated/main/data/chips/{chip_id}.json"
 STM32_DATA_CARGO_URL = "https://raw.githubusercontent.com/embassy-rs/stm32-data-generated/main/stm32-metapac/Cargo.toml"
@@ -222,6 +222,17 @@ class ChipInfo:
             f"Available signals: {', '.join(all_signals)}"
         )
 
+    def find_pin_functions(self, pin: str) -> list[tuple[str, str, int | None]]:
+        """Return sorted (peripheral, signal, af) tuples supported by the given pin."""
+        pin_norm = pin.strip().upper()
+        matches: list[tuple[str, str, int | None]] = []
+        for pname, periph in self.peripherals.items():
+            for opt in periph.pins:
+                if opt.pin.upper() == pin_norm:
+                    matches.append((pname, opt.signal, opt.af))
+        matches.sort(key=lambda item: (item[0], item[1]))
+        return matches
+
 
 def mcu_candidates(mcu: str) -> list[str]:
     """Return ordered candidate chip IDs for stm32-data-generated."""
@@ -337,7 +348,7 @@ def parse_chip_json(data: dict[str, Any]) -> ChipInfo:
     )
 
 
-def get_chip_info(mcu: str, refresh: bool = False) -> ChipInfo:
+def get_chip_info(mcu: str, refresh: bool = False, offline: bool = False) -> ChipInfo:
     """Load ChipInfo from local cache or download from stm32-data-generated."""
     cache_dir = get_chips_cache_dir()
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -349,10 +360,16 @@ def get_chip_info(mcu: str, refresh: bool = False) -> ChipInfo:
             if cached.is_file():
                 return parse_chip_json(json.loads(cached.read_text(encoding="utf-8")))
 
+    if is_offline_mode(offline):
+        raise RuntimeError(
+            f"Offline mode: chip metadata for '{mcu}' is not cached in {cache_dir}. "
+            f"Run `stm32 chip info {mcu}` while online first."
+        )
+
     last_error: Exception | None = None
     with httpx.Client(timeout=20.0, follow_redirects=True) as client:
         for cand in candidates:
-            url = STM32_DATA_CHIP_URL.format(chip_id=cand)
+            url = rewrite_github_url(STM32_DATA_CHIP_URL.format(chip_id=cand))
             try:
                 resp = client.get(url)
                 if resp.status_code == 200:
@@ -371,15 +388,20 @@ def get_chip_info(mcu: str, refresh: bool = False) -> ChipInfo:
     )
 
 
-def search_chips(query: str, refresh: bool = False) -> list[str]:
+def search_chips(query: str, refresh: bool = False, offline: bool = False) -> list[str]:
     """Search known STM32 chip IDs from cached stm32-metapac index."""
     index_dir = get_index_cache_dir()
     index_dir.mkdir(parents=True, exist_ok=True)
     index_file = index_dir / "chips.txt"
 
     if refresh or not index_file.is_file():
+        if is_offline_mode(offline):
+            raise RuntimeError(
+                f"Offline mode: chip index is not cached at {index_file}. "
+                "Run `stm32 chip search \"\"` while online first."
+            )
         with httpx.Client(timeout=25.0, follow_redirects=True) as client:
-            resp = client.get(STM32_DATA_CARGO_URL)
+            resp = client.get(rewrite_github_url(STM32_DATA_CARGO_URL))
             resp.raise_for_status()
             names = sorted({m.group(1).upper() for m in _CARGO_FEATURE_RE.finditer(resp.text)})
             index_file.write_text("\n".join(names) + "\n", encoding="utf-8")

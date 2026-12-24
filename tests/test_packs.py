@@ -53,7 +53,7 @@ def test_download_repo_prefers_highest_cached_tag_offline(tmp_path: Path, monkey
 def test_ensure_series_packs_splits_cmsis_device_version(tmp_path: Path, monkeypatch) -> None:
     calls: list[tuple[str, str | None, bool]] = []
 
-    def _fake_dl(repo: str, version: str | None = None, refresh: bool = False):
+    def _fake_dl(repo: str, version: str | None = None, refresh: bool = False, offline: bool = False):
         calls.append((repo, version, refresh))
         d = tmp_path / repo
         if repo == "cmsis-core":
@@ -92,3 +92,31 @@ def test_ensure_series_packs_splits_cmsis_device_version(tmp_path: Path, monkeyp
     assert loaded.cmsis_core == "v5.9.0_20250520"
     assert loaded.cmsis_device == "v1.10.8"
     assert loaded.hal_driver == "v1.11.7"
+
+
+def test_offline_mode_and_github_mirror_rewrite(tmp_path: Path, monkeypatch) -> None:
+    import pytest
+    from stm32cube_cli import paths as paths_mod
+
+    # Mirror prefix & template rewriting
+    monkeypatch.setenv("STM32CUBE_CLI_GITHUB_MIRROR", "https://ghproxy.example/")
+    assert (
+        paths_mod.rewrite_github_url("https://github.com/STMicroelectronics/cmsis-core.git")
+        == "https://ghproxy.example/https://github.com/STMicroelectronics/cmsis-core.git"
+    )
+    monkeypatch.setenv("STM32CUBE_CLI_GITHUB_MIRROR", "https://mirror.example/?target={url}")
+    assert (
+        paths_mod.rewrite_github_url("https://raw.githubusercontent.com/a/b/c.json")
+        == "https://mirror.example/?target=https://raw.githubusercontent.com/a/b/c.json"
+    )
+    assert paths_mod.rewrite_github_url("https://example.com/file") == "https://example.com/file"
+
+    # Offline mode via env var
+    monkeypatch.setenv("STM32CUBE_CLI_OFFLINE", "1")
+    assert paths_mod.is_offline_mode(False) is True
+
+    monkeypatch.setattr(packs_mod, "get_packs_cache_dir", lambda: tmp_path)
+    with pytest.raises(RuntimeError, match="Offline mode"):
+        packs_mod._download_repo("stm32f4xx-hal-driver", version=None, offline=True)
+    with pytest.raises(RuntimeError, match="Offline mode"):
+        packs_mod._download_repo("stm32f4xx-hal-driver", version="v1.8.6", offline=True)

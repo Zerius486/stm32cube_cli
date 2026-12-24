@@ -13,7 +13,7 @@ from pathlib import Path
 
 import httpx
 
-from stm32cube_cli.paths import get_packs_cache_dir
+from stm32cube_cli.paths import get_packs_cache_dir, is_offline_mode, rewrite_github_url
 
 ST_GITHUB_BASE = "https://github.com/STMicroelectronics"
 
@@ -70,7 +70,7 @@ def _parse_semver_key(tag: str) -> tuple[int, ...]:
 
 def resolve_latest_tag(repo: str) -> str:
     """Resolve the latest semver tag via git ls-remote, falling back to pinned defaults."""
-    url = f"{ST_GITHUB_BASE}/{repo}.git"
+    url = rewrite_github_url(f"{ST_GITHUB_BASE}/{repo}.git")
     try:
         proc = subprocess.run(
             ["git", "ls-remote", "--tags", "--refs", url],
@@ -135,12 +135,23 @@ def _find_cached_latest_tag(repo: str) -> tuple[str, Path] | None:
     return best.name, best
 
 
-def _download_repo(repo: str, version: str | None = None, refresh: bool = False) -> tuple[str, Path]:
+def _download_repo(
+    repo: str,
+    version: str | None = None,
+    refresh: bool = False,
+    offline: bool = False,
+) -> tuple[str, Path]:
     """Download and cache a modular ST GitHub repository."""
     if version is None and not refresh:
         cached = _find_cached_latest_tag(repo)
         if cached is not None:
             return cached
+
+    if version is None and is_offline_mode(offline):
+        raise RuntimeError(
+            f"Offline mode: pack '{repo}' is not cached in {get_packs_cache_dir()}. "
+            "Fetch it while online via `stm32 pack fetch <series>` first."
+        )
 
     tag = version or resolve_latest_tag(repo)
     packs_root = get_packs_cache_dir()
@@ -149,10 +160,16 @@ def _download_repo(repo: str, version: str | None = None, refresh: bool = False)
     if not refresh and target_dir.is_dir() and any(target_dir.iterdir()):
         return tag, target_dir
 
+    if is_offline_mode(offline):
+        raise RuntimeError(
+            f"Offline mode: pack '{repo}' ({tag}) is not cached in {packs_root}. "
+            "Fetch it while online via `stm32 pack fetch <series>` first."
+        )
+
     if target_dir.exists():
         shutil.rmtree(target_dir)
 
-    archive_url = (
+    archive_url = rewrite_github_url(
         f"{ST_GITHUB_BASE}/{repo}/archive/refs/heads/{tag}.tar.gz"
         if tag in ("master", "main")
         else f"{ST_GITHUB_BASE}/{repo}/archive/refs/tags/{tag}.tar.gz"
@@ -177,7 +194,8 @@ def _download_repo(repo: str, version: str | None = None, refresh: bool = False)
 
         if not downloaded:
             # Fallback to shallow git clone
-            cmd = ["git", "clone", "--depth", "1", "--branch", tag, f"{ST_GITHUB_BASE}/{repo}.git", str(staged_dir)]
+            repo_url = rewrite_github_url(f"{ST_GITHUB_BASE}/{repo}.git")
+            cmd = ["git", "clone", "--depth", "1", "--branch", tag, repo_url, str(staged_dir)]
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=False)
             if proc.returncode != 0:
                 raise RuntimeError(f"Failed to download {repo} ({tag}): {proc.stderr.strip()}")
@@ -259,6 +277,7 @@ def ensure_series_packs(
     cmsis_version: str | None = None,
     cmsis_device_version: str | None = None,
     refresh: bool = False,
+    offline: bool = False,
 ) -> SeriesPacks:
     """Ensure cmsis-core, cmsis-device-<series>, and stm32<series>xx-hal-driver are cached."""
     s = series.lower()
@@ -266,9 +285,11 @@ def ensure_series_packs(
     dev_repo = f"cmsis-device-{s}"
     hal_repo = f"stm32{s}xx-hal-driver"
 
-    core_ver, core_dir = _download_repo(core_repo, cmsis_version or DEFAULT_TAGS["cmsis-core"], refresh=refresh)
-    dev_ver, dev_dir = _download_repo(dev_repo, cmsis_device_version, refresh=refresh)
-    hal_ver, hal_dir = _download_repo(hal_repo, hal_version, refresh=refresh)
+    core_ver, core_dir = _download_repo(
+        core_repo, cmsis_version or DEFAULT_TAGS["cmsis-core"], refresh=refresh, offline=offline
+    )
+    dev_ver, dev_dir = _download_repo(dev_repo, cmsis_device_version, refresh=refresh, offline=offline)
+    hal_ver, hal_dir = _download_repo(hal_repo, hal_version, refresh=refresh, offline=offline)
 
     core_inc = find_cmsis_core_include(core_dir)
     dev_inc = dev_dir / "Include"

@@ -820,7 +820,7 @@ timebase = "TIM6"
         },
         interrupts={"TIM6_DAC": 54},
     )
-    monkeypatch.setattr(gen_mod, "get_chip_info_safe", lambda _mcu: chip)
+    monkeypatch.setattr(gen_mod, "get_chip_info_safe", lambda _mcu, offline=False: chip)
     monkeypatch.setattr(gen_mod, "ensure_series_packs", lambda *a, **kw: _dummy_packs(packs_dir))
     monkeypatch.setattr(gen_mod, "resolve_device_files", lambda _p, _m: ("STM32H723xx", startup, system_c))
 
@@ -924,7 +924,7 @@ def test_project_fields_cpp_flags_and_gitignore(tmp_path: Path, monkeypatch) -> 
     from stm32cube_cli import generator as gen_mod
 
     chip = _make_full_h7_chip()
-    monkeypatch.setattr(gen_mod, "get_chip_info_safe", lambda _mcu: chip)
+    monkeypatch.setattr(gen_mod, "get_chip_info_safe", lambda _mcu, offline=False: chip)
 
     proj = tmp_path / "cpp_proj"
     written = gen_mod.init_project(proj, name="my_app", mcu="STM32H723ZG", clock_source="hsi", cpp=True)
@@ -991,7 +991,7 @@ def test_generate_project_pack_lock_precedence(tmp_path: Path, monkeypatch) -> N
     chip = _make_full_h7_chip()
     seen: list[dict[str, object]] = []
 
-    def _fake_ensure(series, hal_version=None, cmsis_version=None, cmsis_device_version=None, refresh=False):
+    def _fake_ensure(series, hal_version=None, cmsis_version=None, cmsis_device_version=None, refresh=False, offline=False):
         seen.append(
             {
                 "series": series,
@@ -1015,7 +1015,7 @@ def test_generate_project_pack_lock_precedence(tmp_path: Path, monkeypatch) -> N
             hal_driver_version=hal_version or "v1.11.7",
         )
 
-    monkeypatch.setattr(gen_mod, "get_chip_info_safe", lambda _mcu: chip)
+    monkeypatch.setattr(gen_mod, "get_chip_info_safe", lambda _mcu, offline=False: chip)
     monkeypatch.setattr(gen_mod, "ensure_series_packs", _fake_ensure)
     monkeypatch.setattr(gen_mod, "resolve_device_files", lambda _p, _m: ("STM32H723xx", startup, system_c))
 
@@ -1126,7 +1126,7 @@ def test_config_stamp_and_needs_regeneration(tmp_path: Path, monkeypatch) -> Non
     system_c = packs_dir / "system_stm32h7xx.c"
     system_c.write_text("// stub", encoding="utf-8")
 
-    monkeypatch.setattr(gen_mod, "get_chip_info_safe", lambda _mcu: _make_full_h7_chip())
+    monkeypatch.setattr(gen_mod, "get_chip_info_safe", lambda _mcu, offline=False: _make_full_h7_chip())
     monkeypatch.setattr(gen_mod, "ensure_series_packs", lambda *a, **kw: _dummy_packs(packs_dir))
     monkeypatch.setattr(gen_mod, "resolve_device_files", lambda _p, _m: ("STM32H723xx", startup, system_c))
 

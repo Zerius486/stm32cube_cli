@@ -144,3 +144,18 @@ def test_h7_adc_inp_pin_validation() -> None:
     )
     assignments = validate_pins(chip, cfg)
     assert [(a.pin, a.signal) for a in assignments] == [("PC4", "INP4"), ("PA3", "INP15")]
+
+
+def test_find_pin_functions_and_offline_cache_miss(tmp_path, monkeypatch) -> None:
+    from stm32cube_cli import chip_db as db_mod
+
+    chip = _sample_chip()
+    assert chip.find_pin_functions("pa9") == [("USART1", "TX", 7)]
+    assert chip.find_pin_functions("PB12") == []
+
+    monkeypatch.setattr(db_mod, "get_chips_cache_dir", lambda: tmp_path)
+    monkeypatch.setattr(db_mod, "get_index_cache_dir", lambda: tmp_path)
+    with pytest.raises(RuntimeError, match="Offline mode"):
+        db_mod.get_chip_info("STM32F407VG", offline=True)
+    with pytest.raises(RuntimeError, match="Offline mode"):
+        db_mod.search_chips("F407", offline=True)

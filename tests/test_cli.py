@@ -18,7 +18,7 @@ runner = CliRunner()
 
 
 def test_gen_error_escapes_rich_markup(tmp_path: Path, monkeypatch) -> None:
-    def _boom(root: Path, refresh_packs: bool = False):
+    def _boom(root: Path, refresh_packs: bool = False, offline: bool = False):
         raise ValueError("FDCAN1 timing mismatch; fix by adjusting [clock] / pllq values")
 
     monkeypatch.setattr(cli_mod, "generate_project", _boom)
@@ -93,7 +93,7 @@ def test_check_command_renders_summary_tables(tmp_path: Path, monkeypatch) -> No
         dma_summary=[("DMA1_Stream0", "USART1.RX", "circular", "byte", 5)],
         warnings=["check [clock] escaped"],
     )
-    monkeypatch.setattr(cli_mod, "check_project", lambda _root: fake_res)
+    monkeypatch.setattr(cli_mod, "check_project", lambda _root, offline=False: fake_res)
     result = runner.invoke(cli_mod.app, ["check", "--dir", str(tmp_path)])
     assert result.exit_code == 0
     assert "Peripheral Clocks & Timing" in result.output
@@ -120,7 +120,7 @@ def test_init_requires_clock_and_hse_for_hse_source(tmp_path: Path, monkeypatch)
         peripherals={},
         interrupts={},
     )
-    monkeypatch.setattr(gen_mod, "get_chip_info_safe", lambda _mcu: chip)
+    monkeypatch.setattr(gen_mod, "get_chip_info_safe", lambda _mcu, offline=False: chip)
 
     # Missing --clock fails
     r_no_clk = runner.invoke(cli_mod.app, ["init", str(tmp_path / "p1"), "--mcu", "STM32H723VG"])
@@ -284,7 +284,7 @@ def test_run_clean_and_unified_release_flag(tmp_path: Path, monkeypatch) -> None
     seen_flash: list[dict[str, object]] = []
     seen_rtt: list[list[str]] = []
 
-    def _fake_build(root: Path, preset=None, clean=False, jobs=None, run_gen=False, no_gen=False):
+    def _fake_build(root: Path, preset=None, clean=False, jobs=None, run_gen=False, no_gen=False, offline=False):
         seen_build.append({"root": root, "preset": preset, "clean": clean, "no_gen": no_gen})
         return BuildResult(root, preset or "Debug", elf.parent, elf, None, None, None)
 
@@ -309,3 +309,64 @@ def test_run_clean_and_unified_release_flag(tmp_path: Path, monkeypatch) -> None
     r3 = runner.invoke(cli_mod.app, ["clean", "--dir", str(proj), "--preset", "Release"])
     assert r3.exit_code == 0
     assert not elf.parent.exists()
+
+
+def test_board_list_chip_context_and_json_outputs(tmp_path: Path, monkeypatch) -> None:
+    import json
+    from stm32cube_cli.chip_db import PeripheralInfo, PinMuxOption
+
+    chip = ChipInfo(
+        name="STM32H723VG",
+        family="STM32H7",
+        line="STM32H723/733",
+        core_name="cm7",
+        memory_regions=[MemoryRegion("FLASH", "flash", 0x08000000, 1048576), MemoryRegion("DTCM", "ram", 0x20000000, 131072)],
+        peripherals={
+            "USART1": PeripheralInfo(
+                name="USART1",
+                address=0x40011000,
+                kind="usart",
+                version="v4",
+                block="USART",
+                pins=[PinMuxOption("PA9", "TX", 7), PinMuxOption("PA10", "RX", 7)],
+            )
+        },
+        interrupts={},
+    )
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "stm32.toml").write_text(
+        '[project]\nname = "demo"\nmcu = "STM32H723VG"\n\n[clock]\nsource = "hsi"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(cli_mod, "get_chip_info", lambda _m, refresh=False, offline=False: chip)
+    monkeypatch.setattr(cli_mod, "list_probes", lambda: ProbeSummary(["p0"], ["d0"], [("/dev/ttyACM0", "ST")]))
+
+    r_board = runner.invoke(cli_mod.app, ["board", "list", "--json"])
+    assert r_board.exit_code == 0
+    boards = json.loads(r_board.output)
+    assert any(b["id"] == "weact-h723vg" for b in boards)
+
+    r_doc = runner.invoke(cli_mod.app, ["doctor", "--json"])
+    assert r_doc.exit_code in (0, 1)
+    assert "tools" in json.loads(r_doc.output)
+
+    r_probe = runner.invoke(cli_mod.app, ["probe", "list", "--json"])
+    assert r_probe.exit_code == 0
+    assert json.loads(r_probe.output)["swd_probes"] == ["p0"]
+
+    r_info = runner.invoke(cli_mod.app, ["chip", "info", "--dir", str(proj), "--json"])
+    assert r_info.exit_code == 0
+    assert json.loads(r_info.output)["name"] == "STM32H723VG"
+
+    r_pins = runner.invoke(cli_mod.app, ["chip", "pins", "USART1", "--dir", str(proj), "--json"])
+    assert r_pins.exit_code == 0
+    assert json.loads(r_pins.output)["peripheral"] == "USART1"
+
+    r_pin = runner.invoke(cli_mod.app, ["chip", "pin", "PA9", "--dir", str(proj), "--json"])
+    assert r_pin.exit_code == 0
+    assert json.loads(r_pin.output)["functions"] == [{"peripheral": "USART1", "signal": "TX", "af": 7}]
+
+    r_chk = runner.invoke(cli_mod.app, ["check", "--dir", str(proj), "--json"])
+    assert r_chk.exit_code == 0
+    assert json.loads(r_chk.output)["mcu"] == "STM32H723VG"
