@@ -1,7 +1,7 @@
 # stm32cube_cli (`stm32`)
 
 [![CI](https://github.com/Zerius486/stm32cube_cli/actions/workflows/ci.yml/badge.svg)](https://github.com/Zerius486/stm32cube_cli/actions/workflows/ci.yml)
-[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-blue.svg)](LICENSE)
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-blue.svg)](LICENSE)
 ![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)
 
 零 STM32CubeMX / STM32CubeIDE / STM32CubeCLT 依赖的跨平台（Linux + Windows）STM32 全流程命令行开发工具。
@@ -26,7 +26,7 @@
 ```text
 stm32cube_cli/
 ├── pyproject.toml                   # 包元数据、依赖与 stm32 / stm32cube 命令入口
-├── LICENSE                          # MITNC-1.0 许可协议
+├── LICENSE                          # MITNC-1.1 许可协议
 ├── .github/workflows/ci.yml         # Linux + Windows 跨平台 CI 测试流水线
 ├── docs/
 │   ├── architecture.md              # 架构设计、模块职责与缓存布局
@@ -152,4 +152,4 @@ stm32 monitor --baud 921600
 
 ## 开源协议
 
-本项目采用 [MITNC-1.0（MIT + NO CLAUDE）](LICENSE) 许可协议（`LicenseRef-MITNC-1.0`）。
+本项目采用 [MITNC-1.1（MIT + No Capture）](LICENSE) 许可协议（`LicenseRef-MITNC-1.1`）。
