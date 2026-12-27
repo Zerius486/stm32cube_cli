@@ -4,6 +4,30 @@ cmake_minimum_required(VERSION 3.22)
 set(STM32_GENERATED_DIR "${CMAKE_CURRENT_LIST_DIR}")
 set(STM32_TARGET_FLAGS {{ target_flags }})
 
+if(NOT STM32CUBE_CLI_PACKS_DIR)
+    if(DEFINED ENV{STM32CUBE_CLI_PACKS_DIR} AND NOT "$ENV{STM32CUBE_CLI_PACKS_DIR}" STREQUAL "")
+        file(TO_CMAKE_PATH "$ENV{STM32CUBE_CLI_PACKS_DIR}" STM32CUBE_CLI_PACKS_DIR)
+    elseif(DEFINED ENV{STM32CUBE_CLI_CACHE_DIR} AND NOT "$ENV{STM32CUBE_CLI_CACHE_DIR}" STREQUAL "")
+        file(TO_CMAKE_PATH "$ENV{STM32CUBE_CLI_CACHE_DIR}/packs" STM32CUBE_CLI_PACKS_DIR)
+    elseif(CMAKE_HOST_WIN32 AND DEFINED ENV{LOCALAPPDATA} AND NOT "$ENV{LOCALAPPDATA}" STREQUAL "")
+        file(TO_CMAKE_PATH "$ENV{LOCALAPPDATA}" _STM32_LOCALAPPDATA)
+        if(EXISTS "${_STM32_LOCALAPPDATA}/stm32cube_cli/stm32cube_cli/Cache/packs")
+            set(STM32CUBE_CLI_PACKS_DIR "${_STM32_LOCALAPPDATA}/stm32cube_cli/stm32cube_cli/Cache/packs")
+        else()
+            set(STM32CUBE_CLI_PACKS_DIR "${_STM32_LOCALAPPDATA}/stm32cube_cli/Cache/packs")
+        endif()
+    elseif(CMAKE_HOST_APPLE)
+        file(TO_CMAKE_PATH "$ENV{HOME}/Library/Caches/stm32cube_cli/packs" STM32CUBE_CLI_PACKS_DIR)
+    elseif(DEFINED ENV{XDG_CACHE_HOME} AND NOT "$ENV{XDG_CACHE_HOME}" STREQUAL "")
+        file(TO_CMAKE_PATH "$ENV{XDG_CACHE_HOME}/stm32cube_cli/packs" STM32CUBE_CLI_PACKS_DIR)
+    else()
+        file(TO_CMAKE_PATH "$ENV{HOME}/.cache/stm32cube_cli/packs" STM32CUBE_CLI_PACKS_DIR)
+    endif()
+endif()
+if(NOT IS_DIRECTORY "${STM32CUBE_CLI_PACKS_DIR}")
+    message(WARNING "STM32CUBE_CLI_PACKS_DIR does not exist: ${STM32CUBE_CLI_PACKS_DIR}. Run 'stm32 gen' or override -DSTM32CUBE_CLI_PACKS_DIR=...")
+endif()
+
 set(STM32_HAL_SOURCES
 {% for src in hal_sources %}
     "{{ src }}"
@@ -63,6 +87,19 @@ target_compile_options(stm32_bsp PRIVATE
 )
 
 function(stm32_configure_target TARGET_NAME)
+    cmake_parse_arguments(_STM32 "" "OUTPUT_NAME" "" ${ARGN})
+    get_target_property(_STM32_EXISTING_OUT ${TARGET_NAME} OUTPUT_NAME)
+    if(_STM32_OUTPUT_NAME)
+        set(_STM32_OUT_NAME "${_STM32_OUTPUT_NAME}")
+    elseif(_STM32_EXISTING_OUT)
+        set(_STM32_OUT_NAME "${_STM32_EXISTING_OUT}")
+    elseif(STM32_OUTPUT_NAME)
+        set(_STM32_OUT_NAME "${STM32_OUTPUT_NAME}")
+    elseif("${TARGET_NAME}" STREQUAL "${CMAKE_PROJECT_NAME}")
+        set(_STM32_OUT_NAME "{{ project_name }}")
+    else()
+        set(_STM32_OUT_NAME "${TARGET_NAME}")
+    endif()
     target_link_libraries(${TARGET_NAME} PRIVATE stm32_bsp m)
     target_compile_options(${TARGET_NAME} PRIVATE
         ${STM32_TARGET_FLAGS}
@@ -82,7 +119,7 @@ function(stm32_configure_target TARGET_NAME)
         ${STM32_TARGET_FLAGS}
         -T "${STM32_GENERATED_DIR}/linker.ld"
         --specs=nano.specs
-        -Wl,-Map=${CMAKE_BINARY_DIR}/{{ project_name }}.map
+        -Wl,-Map=${CMAKE_BINARY_DIR}/${_STM32_OUT_NAME}.map
         -Wl,--gc-sections
         -Wl,--print-memory-usage
 {% if use_printf_float %}
@@ -90,7 +127,7 @@ function(stm32_configure_target TARGET_NAME)
 {% endif %}
     )
     set_target_properties(${TARGET_NAME} PROPERTIES
-        OUTPUT_NAME "{{ project_name }}"
+        OUTPUT_NAME "${_STM32_OUT_NAME}"
         SUFFIX ".elf"
         C_STANDARD {{ c_standard }}
         C_STANDARD_REQUIRED ON

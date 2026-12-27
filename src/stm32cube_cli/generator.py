@@ -33,6 +33,7 @@ from stm32cube_cli.packs import (
     resolve_irq_base,
     write_pack_lock,
 )
+from stm32cube_cli.paths import get_packs_cache_dir
 
 _HAL_MODULE_DEFINE_RE = re.compile(
     r"^(\s*)(?:/\*\s*)?#define\s+(HAL_[A-Z0-9_]+_MODULE_ENABLED)\b.*$"
@@ -88,6 +89,17 @@ class CheckResult:
     nvic_summary: list[tuple[int, str, str]]
     dma_summary: list[tuple[str, str, str, str, int]]
     warnings: list[str] = field(default_factory=list)
+
+
+def _format_pack_path(path: Path, packs_root: Path) -> str:
+    """Relativize paths under packs_root to ${STM32CUBE_CLI_PACKS_DIR}/<rel>."""
+    resolved = path.resolve()
+    root = packs_root.resolve()
+    try:
+        rel = resolved.relative_to(root)
+    except ValueError:
+        return path.as_posix()
+    return f"${{STM32CUBE_CLI_PACKS_DIR}}/{rel.as_posix()}"
 
 
 def _jinja_env() -> Environment:
@@ -1464,16 +1476,17 @@ def _build_template_context(
             )
         )
 
+    packs_root = get_packs_cache_dir()
     include_dirs: list[str] = []
     if packs is not None:
         include_dirs = [
-            packs.cmsis_core_include.as_posix(),
-            packs.cmsis_device_include.as_posix(),
-            packs.hal_driver_include.as_posix(),
+            _format_pack_path(packs.cmsis_core_include, packs_root),
+            _format_pack_path(packs.cmsis_device_include, packs_root),
+            _format_pack_path(packs.hal_driver_include, packs_root),
         ]
         legacy_inc = packs.hal_driver_include / "Legacy"
         if legacy_inc.is_dir():
-            include_dirs.append(legacy_inc.as_posix())
+            include_dirs.append(_format_pack_path(legacy_inc, packs_root))
 
     # Console (printf redirection)
     raw_console = config.console.target.strip()
@@ -1577,9 +1590,9 @@ def _build_template_context(
         "adcs": adcs,
         "irq_handlers": irq_handlers,
         "target_flags": " ".join(chip.gcc_cpu_flags),
-        "hal_sources": [p.as_posix() for p in (hal_sources or [])],
-        "system_c_path": system_c.as_posix() if system_c is not None else "",
-        "startup_asm_path": startup_asm.as_posix() if startup_asm is not None else "",
+        "hal_sources": [_format_pack_path(p, packs_root) for p in (hal_sources or [])],
+        "system_c_path": _format_pack_path(system_c, packs_root) if system_c is not None else "",
+        "startup_asm_path": _format_pack_path(startup_asm, packs_root) if startup_asm is not None else "",
         "include_dirs": include_dirs,
         "cmsis_device_macro": cmsis_macro,
         "hse_hz": config.clock.hse_hz,

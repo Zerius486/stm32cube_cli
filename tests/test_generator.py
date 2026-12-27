@@ -961,14 +961,84 @@ def test_project_fields_cpp_flags_and_gitignore(tmp_path: Path, monkeypatch) -> 
         hal_sources=[],
     )
     gen_cmake = _jinja_env().get_template("stm32_generated.cmake.j2").render(**ctx)
-    assert 'OUTPUT_NAME "renamed_fw"' in gen_cmake
+    assert 'set(_STM32_OUT_NAME "renamed_fw")' in gen_cmake
+    assert 'OUTPUT_NAME "${_STM32_OUT_NAME}"' in gen_cmake
     assert "C_STANDARD 17" in gen_cmake
     assert "CXX_STANDARD 20" in gen_cmake
     assert "CXX_STANDARD_REQUIRED ON" in gen_cmake
     assert "$<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions -fno-rtti -fno-threadsafe-statics>" in gen_cmake
-    assert "-Wl,-Map=${CMAKE_BINARY_DIR}/renamed_fw.map" in gen_cmake
+    assert "-Wl,-Map=${CMAKE_BINARY_DIR}/${_STM32_OUT_NAME}.map" in gen_cmake
     assert "$<TARGET_FILE_BASE_NAME:${TARGET_NAME}>.bin" in gen_cmake
     assert "$<TARGET_FILE_BASE_NAME:${TARGET_NAME}>.hex" in gen_cmake
+
+
+def test_relocatable_packs_dir_and_flexible_output_name(tmp_path: Path, monkeypatch) -> None:
+    cache_root = tmp_path / "cache"
+    packs_root = cache_root / "packs"
+    cmsis_inc = packs_root / "cmsis-core" / "v5.9.0" / "Include"
+    dev_dir = packs_root / "cmsis-device-h7" / "v1.10.8"
+    hal_src = packs_root / "stm32h7xx-hal-driver" / "v1.11.7" / "Src"
+    hal_inc = packs_root / "stm32h7xx-hal-driver" / "v1.11.7" / "Inc"
+    for d in (cmsis_inc, dev_dir / "Include", hal_src, hal_inc / "Legacy"):
+        d.mkdir(parents=True, exist_ok=True)
+    hal_c = hal_src / "stm32h7xx_hal.c"
+    hal_c.write_text("", encoding="utf-8")
+    startup = dev_dir / "startup_stm32h723xx.s"
+    startup.write_text("", encoding="utf-8")
+    system_c = dev_dir / "system_stm32h7xx.c"
+    system_c.write_text("", encoding="utf-8")
+
+    external_inc = tmp_path / "external_extra"
+    external_inc.mkdir()
+
+    monkeypatch.setenv("STM32CUBE_CLI_CACHE_DIR", str(cache_root))
+
+    chip = _make_full_h7_chip()
+    cfg = Stm32Config.model_validate(
+        {
+            "project": {"name": "reloc_fw", "mcu": "STM32H723ZG"},
+            "clock": {"source": "hsi"},
+        }
+    )
+    packs = SeriesPacks(
+        series="h7",
+        cmsis_core_dir=cmsis_inc.parent,
+        cmsis_core_include=cmsis_inc,
+        cmsis_device_dir=dev_dir,
+        cmsis_device_include=dev_dir / "Include",
+        hal_driver_dir=hal_src.parent,
+        hal_driver_include=hal_inc,
+        hal_driver_src=hal_src,
+        cmsis_core_version="v5.9.0",
+        cmsis_device_version="v1.10.8",
+        hal_driver_version="v1.11.7",
+    )
+    ctx = _build_template_context(
+        config=cfg,
+        chip=chip,
+        clock=solve_clock(chip, cfg.clock),
+        packs=packs,
+        cmsis_macro="STM32H723xx",
+        startup_asm=startup,
+        system_c=system_c,
+        hal_sources=[hal_c, external_inc],
+    )
+    gen_cmake = _jinja_env().get_template("stm32_generated.cmake.j2").render(**ctx)
+
+    assert str(packs_root.resolve()) not in gen_cmake
+    assert "${STM32CUBE_CLI_PACKS_DIR}/cmsis-core/v5.9.0/Include" in gen_cmake
+    assert "${STM32CUBE_CLI_PACKS_DIR}/stm32h7xx-hal-driver/v1.11.7/Inc/Legacy" in gen_cmake
+    assert "${STM32CUBE_CLI_PACKS_DIR}/stm32h7xx-hal-driver/v1.11.7/Src/stm32h7xx_hal.c" in gen_cmake
+    assert "${STM32CUBE_CLI_PACKS_DIR}/cmsis-device-h7/v1.10.8/system_stm32h7xx.c" in gen_cmake
+    assert "${STM32CUBE_CLI_PACKS_DIR}/cmsis-device-h7/v1.10.8/startup_stm32h723xx.s" in gen_cmake
+    assert external_inc.as_posix() in gen_cmake
+
+    assert "stm32cube_cli/stm32cube_cli/Cache/packs" in gen_cmake
+    assert "stm32cube_cli/Cache/packs" in gen_cmake
+    assert "cmake_parse_arguments(_STM32 \"\" \"OUTPUT_NAME\" \"\" ${ARGN})" in gen_cmake
+    assert "elseif(STM32_OUTPUT_NAME)" in gen_cmake
+    assert 'elseif("${TARGET_NAME}" STREQUAL "${CMAKE_PROJECT_NAME}")' in gen_cmake
+    assert 'set(_STM32_OUT_NAME "reloc_fw")' in gen_cmake
 
 
 def test_generate_project_pack_lock_precedence(tmp_path: Path, monkeypatch) -> None:
