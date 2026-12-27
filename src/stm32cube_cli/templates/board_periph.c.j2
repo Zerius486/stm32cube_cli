@@ -31,7 +31,7 @@ __attribute__((weak)) void Error_Handler(void)
     }
 }
 
-static void board_gpio_init(void)
+void board_gpio_init(void)
 {
 {% if gpios %}
     GPIO_InitTypeDef GPIO_InitStruct = {0};
@@ -59,53 +59,52 @@ static void board_gpio_init(void)
 }
 
 {% if dma_channels %}
-static void board_dma_init(void)
+void board_dma_init(void)
 {
 {% for ctrl in dma_controllers %}
     __HAL_RCC_{{ ctrl }}_CLK_ENABLE();
-{% endfor %}
-{% for d in dma_channels %}
-{% if d.irq %}
-    HAL_NVIC_SetPriority({{ d.irq_base }}_IRQn, {{ d.irq_priority }}, 0);
-    HAL_NVIC_EnableIRQ({{ d.irq_base }}_IRQn);
-{% endif %}
 {% endfor %}
 }
 {% endif %}
 
 {% macro emit_dma_init(d, handle_var) %}
-    {{ d.handle_name }}.Instance = {{ d.instance_macro }};
+        __HAL_RCC_{{ d.controller }}_CLK_ENABLE();
+        {{ d.handle_name }}.Instance = {{ d.instance_macro }};
 {% if d.is_dmamux %}
-    {{ d.handle_name }}.Init.Request = (uint32_t){{ d.request_int }}U;
+        {{ d.handle_name }}.Init.Request = (uint32_t){{ d.request_int }}U;
 {% elif d.is_f4_stream %}
-    {{ d.handle_name }}.Init.Channel = DMA_CHANNEL_{{ d.request_int }};
+        {{ d.handle_name }}.Init.Channel = DMA_CHANNEL_{{ d.request_int }};
 {% endif %}
-    {{ d.handle_name }}.Init.Direction = {{ d.direction_macro }};
-    {{ d.handle_name }}.Init.PeriphInc = DMA_PINC_DISABLE;
-    {{ d.handle_name }}.Init.MemInc = DMA_MINC_ENABLE;
-    {{ d.handle_name }}.Init.PeriphDataAlignment = {{ d.periph_align_macro }};
-    {{ d.handle_name }}.Init.MemDataAlignment = {{ d.mem_align_macro }};
-    {{ d.handle_name }}.Init.Mode = {{ d.mode_macro }};
-    {{ d.handle_name }}.Init.Priority = {{ d.priority_macro }};
+        {{ d.handle_name }}.Init.Direction = {{ d.direction_macro }};
+        {{ d.handle_name }}.Init.PeriphInc = DMA_PINC_DISABLE;
+        {{ d.handle_name }}.Init.MemInc = DMA_MINC_ENABLE;
+        {{ d.handle_name }}.Init.PeriphDataAlignment = {{ d.periph_align_macro }};
+        {{ d.handle_name }}.Init.MemDataAlignment = {{ d.mem_align_macro }};
+        {{ d.handle_name }}.Init.Mode = {{ d.mode_macro }};
+        {{ d.handle_name }}.Init.Priority = {{ d.priority_macro }};
 {% if series in ("h7", "f4") and d.controller != "BDMA" %}
-    {{ d.handle_name }}.Init.FIFOMode = {{ "DMA_FIFOMODE_ENABLE" if d.fifo else "DMA_FIFOMODE_DISABLE" }};
+        {{ d.handle_name }}.Init.FIFOMode = {{ "DMA_FIFOMODE_ENABLE" if d.fifo else "DMA_FIFOMODE_DISABLE" }};
 {% if d.fifo %}
-    {{ d.handle_name }}.Init.FIFOThreshold = {{ d.fifo_threshold_macro }};
-    {{ d.handle_name }}.Init.MemBurst = DMA_MBURST_SINGLE;
-    {{ d.handle_name }}.Init.PeriphBurst = DMA_PBURST_SINGLE;
+        {{ d.handle_name }}.Init.FIFOThreshold = {{ d.fifo_threshold_macro }};
+        {{ d.handle_name }}.Init.MemBurst = DMA_MBURST_SINGLE;
+        {{ d.handle_name }}.Init.PeriphBurst = DMA_PBURST_SINGLE;
 {% endif %}
 {% endif %}
-    if (HAL_DMA_Init(&{{ d.handle_name }}) != HAL_OK)
-    {
-        Error_Handler();
-    }
-    __HAL_LINKDMA({{ handle_var }}, {{ d.link_member }}, {{ d.handle_name }});
+        if (HAL_DMA_Init(&{{ d.handle_name }}) != HAL_OK)
+        {
+            Error_Handler();
+        }
+        __HAL_LINKDMA({{ handle_var }}, {{ d.link_member }}, {{ d.handle_name }});
+{% if d.irq %}
+        HAL_NVIC_SetPriority({{ d.irq_base }}_IRQn, {{ d.irq_priority }}, 0);
+        HAL_NVIC_EnableIRQ({{ d.irq_base }}_IRQn);
+{% endif %}
 {% endmacro %}
 
 {% if uarts %}
-static void board_uart_init(void)
-{
 {% for u in uarts %}
+void board_init_{{ u.instance | lower }}(void)
+{
     {{ u.handle }}.Instance = {{ u.instance }};
     {{ u.handle }}.Init.BaudRate = {{ u.baud }};
     {{ u.handle }}.Init.WordLength = {{ u.word_length_macro }};
@@ -127,6 +126,13 @@ static void board_uart_init(void)
     {
         Error_Handler();
     }
+}
+
+{% endfor %}
+void board_uart_init(void)
+{
+{% for u in uarts %}
+    board_init_{{ u.instance | lower }}();
 {% endfor %}
 }
 
@@ -192,9 +198,9 @@ void HAL_UART_MspInit(UART_HandleTypeDef *huart)
 {% endif %}
 
 {% if spis %}
-static void board_spi_init(void)
-{
 {% for s in spis %}
+void board_init_{{ s.instance | lower }}(void)
+{
     {{ s.handle }}.Instance = {{ s.instance }};
     {{ s.handle }}.Init.Mode = {{ s.mode_macro }};
     {{ s.handle }}.Init.Direction = SPI_DIRECTION_2LINES;
@@ -219,6 +225,13 @@ static void board_spi_init(void)
     {
         Error_Handler();
     }
+}
+
+{% endfor %}
+void board_spi_init(void)
+{
+{% for s in spis %}
+    board_init_{{ s.instance | lower }}();
 {% endfor %}
 }
 
@@ -255,9 +268,9 @@ void HAL_SPI_MspInit(SPI_HandleTypeDef *hspi)
 {% endif %}
 
 {% if i2cs %}
-static void board_i2c_init(void)
-{
 {% for i in i2cs %}
+void board_init_{{ i.instance | lower }}(void)
+{
     {{ i.handle }}.Instance = {{ i.instance }};
 {% if i.version == "v1" %}
     {{ i.handle }}.Init.ClockSpeed = {{ i.speed_hz }};
@@ -278,6 +291,13 @@ static void board_i2c_init(void)
     {
         Error_Handler();
     }
+}
+
+{% endfor %}
+void board_i2c_init(void)
+{
+{% for i in i2cs %}
+    board_init_{{ i.instance | lower }}();
 {% endfor %}
 }
 
@@ -325,12 +345,13 @@ void HAL_I2C_MspInit(I2C_HandleTypeDef *hi2c)
 {% endif %}
 
 {% if tims %}
-static void board_tim_init(void)
+{% for t in tims %}
+void board_init_{{ t.instance | lower }}(void)
 {
     TIM_MasterConfigTypeDef sMasterConfig = {0};
+{% if t.channels %}
     TIM_OC_InitTypeDef sConfigOC = {0};
-    (void)sConfigOC;
-{% for t in tims %}
+{% endif %}
     {{ t.handle }}.Instance = {{ t.instance }};
     {{ t.handle }}.Init.Prescaler = {{ t.prescaler }};
     {{ t.handle }}.Init.CounterMode = TIM_COUNTERMODE_UP;
@@ -370,6 +391,13 @@ static void board_tim_init(void)
         Error_Handler();
     }
 {% endif %}
+}
+
+{% endfor %}
+void board_tim_init(void)
+{
+{% for t in tims %}
+    board_init_{{ t.instance | lower }}();
 {% endfor %}
 }
 
@@ -421,9 +449,9 @@ void HAL_TIM_PWM_MspInit(TIM_HandleTypeDef *htim)
 {% endif %}
 
 {% if cans %}
-static void board_can_init(void)
-{
 {% for c in cans %}
+void board_init_{{ c.instance | lower }}(void)
+{
 {% if c.is_fdcan %}
     {{ c.handle }}.Instance = {{ c.instance }};
 {% if series == "g4" %}
@@ -480,6 +508,13 @@ static void board_can_init(void)
         Error_Handler();
     }
 {% endif %}
+}
+
+{% endfor %}
+void board_can_init(void)
+{
+{% for c in cans %}
+    board_init_{{ c.instance | lower }}();
 {% endfor %}
 }
 
@@ -576,10 +611,10 @@ void HAL_CAN_MspInit(CAN_HandleTypeDef *hcan)
 {% endif %}
 
 {% if adcs %}
-static void board_adc_init(void)
+{% for a in adcs %}
+void board_init_{{ a.instance | lower }}(void)
 {
     ADC_ChannelConfTypeDef sConfig = {0};
-{% for a in adcs %}
     {{ a.handle }}.Instance = {{ a.instance }};
 {% if series == "h7" %}
     {{ a.handle }}.Init.ClockPrescaler = ADC_CLOCK_ASYNC_DIV2;
@@ -652,6 +687,13 @@ static void board_adc_init(void)
         Error_Handler();
     }
 {% endfor %}
+}
+
+{% endfor %}
+void board_adc_init(void)
+{
+{% for a in adcs %}
+    board_init_{{ a.instance | lower }}();
 {% endfor %}
 }
 
@@ -736,7 +778,7 @@ __attribute__((weak)) void board_pre_init(void)
 {
 }
 
-void board_init(void)
+void board_core_init(void)
 {
 {% if mpu_regions %}
     board_mpu_init();
@@ -753,6 +795,11 @@ void board_init(void)
 {% endif %}
     HAL_Init();
     SystemClock_Config();
+}
+
+__attribute__((weak)) void board_init(void)
+{
+    board_core_init();
     board_gpio_init();
 {% if dma_channels %}
     board_dma_init();

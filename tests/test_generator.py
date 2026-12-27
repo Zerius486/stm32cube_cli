@@ -1347,3 +1347,139 @@ def test_console_redirection_and_physical_timing(tmp_path: Path) -> None:
     )
     with pytest.raises(ValueError, match="must enable TX"):
         _build_template_context(cfg_rx, chip, solve_clock(chip, cfg_rx.clock))
+
+
+def test_granular_and_per_peripheral_init_api(tmp_path: Path) -> None:
+    chip = ChipInfo(
+        name="STM32H723VG",
+        family="STM32H7",
+        line="STM32H723/733",
+        core_name="cm7",
+        memory_regions=[
+            MemoryRegion("FLASH", "flash", 0x08000000, 1048576),
+            MemoryRegion("DTCM", "ram", 0x20000000, 131072),
+        ],
+        dma_channels=[ChipDmaChannel("DMA1_CH0", "DMA1", 0, "DMAMUX1")],
+        peripherals={
+            "USART1": PeripheralInfo(
+                name="USART1",
+                address=0x40011000,
+                kind="usart",
+                version="v4",
+                block="USART",
+                pins=[PinMuxOption("PA9", "TX", 7), PinMuxOption("PA10", "RX", 7)],
+                interrupts={"GLOBAL": "USART1"},
+                rcc={"enable": {"field": "USART1EN"}},
+                dma_options=[PeripheralDmaOption("RX", dmamux="DMAMUX1", request=41)],
+            ),
+            "SPI2": PeripheralInfo(
+                name="SPI2",
+                address=0x40003800,
+                kind="spi",
+                version="v3",
+                block="SPI",
+                pins=[PinMuxOption("PB13", "SCK", 5)],
+                rcc={"enable": {"field": "SPI2EN"}},
+            ),
+            "I2C1": PeripheralInfo(
+                name="I2C1",
+                address=0x40005400,
+                kind="i2c",
+                version="v2",
+                block="I2C",
+                pins=[PinMuxOption("PB6", "SCL", 4), PinMuxOption("PB7", "SDA", 4)],
+                rcc={"enable": {"field": "I2C1EN"}},
+            ),
+            "TIM2": PeripheralInfo(
+                name="TIM2",
+                address=0x40000000,
+                kind="timer",
+                version="v1",
+                block="TIM_GP32",
+                rcc={"bus_clock": "PCLK1", "enable": {"field": "TIM2EN"}},
+            ),
+            "FDCAN1": PeripheralInfo(
+                name="FDCAN1",
+                address=0x4000A000,
+                kind="can",
+                version="fdcan_v1",
+                block="FDCAN",
+                pins=[PinMuxOption("PD1", "TX", 9), PinMuxOption("PD0", "RX", 9)],
+                interrupts={"IT0": "FDCAN1_IT0"},
+                rcc={"enable": {"field": "FDCANEN"}},
+            ),
+            "ADC1": PeripheralInfo(
+                name="ADC1",
+                address=0x40022000,
+                kind="adc",
+                version="v3",
+                block="ADC",
+                pins=[PinMuxOption("PC4", "INP4", None)],
+                rcc={"enable": {"field": "ADC12EN"}},
+            ),
+        },
+        interrupts={"USART1": 37, "FDCAN1_IT0": 19},
+    )
+    cfg = Stm32Config.model_validate(
+        {
+            "project": {"name": "granular", "mcu": "STM32H723VG"},
+            "clock": {"source": "hse", "hse_hz": 25_000_000},
+            "peripherals": {
+                "uart": {"USART1": {"tx": "PA9", "rx": "PA10", "dma": {"rx": {"mode": "circular", "irq": True}}}},
+                "spi": {"SPI2": {"sck": "PB13"}},
+                "i2c": {"I2C1": {"scl": "PB6", "sda": "PB7"}},
+                "tim": {"TIM2": {"freq_hz": 1000.0}},
+                "can": {"FDCAN1": {"tx": "PD1", "rx": "PD0", "baud": 1_000_000}},
+                "adc": {"ADC1": {"channels": {4: "PC4"}}},
+            },
+        }
+    )
+    ctx = _build_template_context(cfg, chip, solve_clock(chip, cfg.clock), packs=_dummy_packs(tmp_path))
+    env = _jinja_env()
+    header_h = env.get_template("board_config.h.j2").render(**ctx)
+    periph_c = env.get_template("board_periph.c.j2").render(**ctx)
+
+    for decl in (
+        "void board_core_init(void);",
+        "void board_gpio_init(void);",
+        "void board_dma_init(void);",
+        "void board_uart_init(void);",
+        "void board_init_usart1(void);",
+        "void board_spi_init(void);",
+        "void board_init_spi2(void);",
+        "void board_i2c_init(void);",
+        "void board_init_i2c1(void);",
+        "void board_tim_init(void);",
+        "void board_init_tim2(void);",
+        "void board_can_init(void);",
+        "void board_init_fdcan1(void);",
+        "void board_adc_init(void);",
+        "void board_init_adc1(void);",
+    ):
+        assert decl in header_h
+
+    assert "static void board_" not in periph_c
+    assert "__attribute__((weak)) void board_init(void)" in periph_c
+
+    dma_fn = periph_c.split("void board_dma_init(void)", 1)[1].split("void board_init_usart1(void)", 1)[0]
+    assert "__HAL_RCC_DMA1_CLK_ENABLE();" in dma_fn
+    assert "HAL_NVIC_EnableIRQ" not in dma_fn
+
+    uart_msp = periph_c.split("void HAL_UART_MspInit(", 1)[1].split("void board_init_spi2(", 1)[0]
+    assert (
+        uart_msp.index("__HAL_RCC_DMA1_CLK_ENABLE();")
+        < uart_msp.index("HAL_DMA_Init(&hdma_usart1_rx)")
+        < uart_msp.index("__HAL_LINKDMA(huart, hdmarx, hdma_usart1_rx);")
+        < uart_msp.index("HAL_NVIC_SetPriority(DMA1_STREAM0_IRQn, 5, 0);")
+        < uart_msp.index("HAL_NVIC_EnableIRQ(DMA1_STREAM0_IRQn);")
+    )
+
+    for call in (
+        "board_init_usart1();",
+        "board_init_spi2();",
+        "board_init_i2c1();",
+        "board_init_tim2();",
+        "board_init_fdcan1();",
+        "board_init_adc1();",
+    ):
+        assert call in periph_c

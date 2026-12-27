@@ -389,15 +389,18 @@ def test_zero_init_mpu_cache_audit_and_freertos_heap(tmp_path: Path) -> None:
     assert "extern uint8_t _edma_buffer[];" in periph_c
     assert "__DSB();" in periph_c
 
-    init_body = periph_c.split("void board_init(void)", 1)[1]
+    core_body = periph_c.split("void board_core_init(void)", 1)[1].split("void board_init(void)", 1)[0]
     assert (
-        init_body.index("board_mpu_init();")
-        < init_body.index("board_pre_init();")
-        < init_body.index("board_zero_noload_sections();")
-        < init_body.index("SCB_EnableICache();")
-        < init_body.index("SCB_EnableDCache();")
-        < init_body.index("HAL_Init();")
+        core_body.index("board_mpu_init();")
+        < core_body.index("board_pre_init();")
+        < core_body.index("board_zero_noload_sections();")
+        < core_body.index("SCB_EnableICache();")
+        < core_body.index("SCB_EnableDCache();")
+        < core_body.index("HAL_Init();")
     )
+    assert "__attribute__((weak)) void board_init(void)" in periph_c
+    init_body = periph_c.split("__attribute__((weak)) void board_init(void)", 1)[1]
+    assert "board_core_init();" in init_body
 
     # 2) Bare-metal default heap = 0x400; explicit heap overrides FreeRTOS default
     cfg_bm = Stm32Config.model_validate(

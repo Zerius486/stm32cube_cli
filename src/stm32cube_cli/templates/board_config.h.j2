@@ -46,6 +46,47 @@ void board_mpu_init(void);
 void board_zero_noload_sections(void);
 {% endif %}
 void board_pre_init(void);
+void board_core_init(void);
+void board_gpio_init(void);
+{% if dma_channels %}
+void board_dma_init(void);
+{% endif %}
+{% if uarts %}
+void board_uart_init(void);
+{% for u in uarts %}
+void board_init_{{ u.instance | lower }}(void);
+{% endfor %}
+{% endif %}
+{% if spis %}
+void board_spi_init(void);
+{% for s in spis %}
+void board_init_{{ s.instance | lower }}(void);
+{% endfor %}
+{% endif %}
+{% if i2cs %}
+void board_i2c_init(void);
+{% for i in i2cs %}
+void board_init_{{ i.instance | lower }}(void);
+{% endfor %}
+{% endif %}
+{% if tims %}
+void board_tim_init(void);
+{% for t in tims %}
+void board_init_{{ t.instance | lower }}(void);
+{% endfor %}
+{% endif %}
+{% if cans %}
+void board_can_init(void);
+{% for c in cans %}
+void board_init_{{ c.instance | lower }}(void);
+{% endfor %}
+{% endif %}
+{% if adcs %}
+void board_adc_init(void);
+{% for a in adcs %}
+void board_init_{{ a.instance | lower }}(void);
+{% endfor %}
+{% endif %}
 void board_init(void);
 void SystemClock_Config(void);
 void Error_Handler(void);
