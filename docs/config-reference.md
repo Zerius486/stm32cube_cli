@@ -21,7 +21,7 @@ cpp = false
 
 | 字段 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `name` | `str` | 必填 | CMake 工程输出名（设置 `OUTPUT_NAME` 与 `.elf/.bin/.hex/.map` 文件名） |
+| `name` | `str` | 必填 | CMake 工程默认输出名（对 `${CMAKE_PROJECT_NAME}` 设置 `OUTPUT_NAME` 与 `.elf/.bin/.hex/.map`；其它目标默认使用 `${TARGET_NAME}`，亦可用 `stm32_configure_target(<t> OUTPUT_NAME <n>)` 或 `-DSTM32_OUTPUT_NAME=<n>` 覆盖） |
 | `mcu` | `str` | 必填 | 目标型号（如 `STM32H723ZG`、`STM32F407VG`、`STM32F103C8`） |
 | `c_standard` | `str` | `"11"` | C 语言标准（作用于 `stm32_bsp` 与主目标） |
 | `cpp` | `bool` | `false` | 是否启用裸机 C++ 支持（自动附加 `-fno-exceptions -fno-rtti -fno-threadsafe-statics`） |
@@ -76,17 +76,20 @@ timeout_ms = 100        # HAL_UART_Transmit 超时时间（ms）
 
 ## 4. `[hal]`
 
-用于对接 FreeRTOS 等 RTOS 或替换 HAL 1ms 滴答定时器：
+用于对接 FreeRTOS 等 RTOS、替换 HAL 1ms 滴答定时器或控制 STM32H7 I/D-Cache：
 
 ```toml
 [hal]
 timebase = "TIM6"
 timebase_irq_priority = 15
 rtos = "freertos"       # "none" | "freertos"
+enable_icache = true    # H7 是否在 board_core_init() 中开启 I-Cache
+enable_dcache = true    # H7 是否在 board_core_init() 中开启 D-Cache
 ```
 
 - 当 `timebase` 不为 `"SysTick"` 时：自动生成 `generated/hal_timebase_tim.c`、启用 HAL `TIM` 驱动并设置 `TICK_INT_PRIORITY`。该定时器不能与 `[peripherals.tim]` 中的实例重复。
-- 当 `rtos = "freertos"` 时：`generated/stm32_it.c` 不生成 `SVC_Handler`、`PendSV_Handler` 与 `SysTick_Handler`，完全交由 FreeRTOS `port.c` 接管。
+- 当 `rtos = "freertos"` 时：`generated/stm32_it.c` 不生成 `SVC_Handler`、`PendSV_Handler` 与 `SysTick_Handler`，完全交由 FreeRTOS `port.c` 接管，且 `build.heap_size` 省略时默认 `0x0`（避免与 `heap_4` 等重复预留 `_Min_Heap_Size`）。
+- STM32H7 且 `enable_dcache = true` 时，若存在 DMA 通道却无 Non-Cacheable MPU 区域，或名称含 `dma` 的非 DTCM/ITCM 自定义 RAM 段未被 Non-Cacheable MPU 区域覆盖，`stm32 check` / `stm32 gen` 会输出一致性风险警告。
 
 ---
 
@@ -102,11 +105,13 @@ primary_ram = "AXISRAM"
 origin = 0x30000000
 size = 32768
 kind = "ram"            # "ram" | "flash"
+cacheable = false       # 可选（仅 ram）；自动派生 Non-Cacheable/Normal MPU 区域
 
 [linker.sections.dma_buffer]
 region = "RAM_D2"
 align = 32
 noload = true
+zero_init = true        # 可选（仅 ram）；在 board_zero_noload_sections() 中冷启动清零 + __DSB()
 
 # 如需在 Flash 末尾划出独立参数扇区（同时缩小主 FLASH）：
 # [linker.regions.FLASH]
@@ -126,12 +131,33 @@ noload = true
 ```
 
 - 自定义 `[linker.regions.<NAME>]` 中 `kind = "ram"` 会自动替代落入其地址范围的芯片子区间（如 `RAM_D2` 自动合并 `SRAM1` + `SRAM2`）。
+- `cacheable = false` / `true`（仅允许 `kind = "ram"`）自动生成 `MPU_TEX_LEVEL1`（Normal 内存，避免 Strongly-Ordered 非对齐访问 Fault）的弱符号 `board_mpu_init()`；`false` 为 Non-Cacheable/Non-Bufferable，`true` 为 Write-Back/Write-Allocate。
 - `kind = "flash"` 时仅 `NAME = "FLASH"` 覆写主 `FLASH`，其余名称（如 `FLASH_PARAM`）会生成额外的 `(rx)` 内存区并自动校验所有 Flash 区域互不重叠。
-- `[linker.sections.<NAME>]` 会生成 `.NAME` 输出段及起止符号 `_sNAME` / `_eNAME`。
+- `[linker.sections.<NAME>]` 会生成 `.NAME` 输出段及起止符号 `_sNAME` / `_eNAME`。开启 `zero_init = true`（仅允许 RAM 区域）后，`board_core_init()` 会在 `board_mpu_init()` 与 `board_pre_init()` 之后、开启 I/D-Cache 与 `HAL_Init()` 之前自动执行 `board_zero_noload_sections()`（在 H7 D2 域地址范围内自动使能 `D2SRAM1/2/3` 时钟并追加 `__DSB()`）。
 
 ---
 
-## 6. `[peripherals.*]` 与 DMA 配置
+## 6. `[mpu]`
+
+如需显式控制 MPU 区域属性（优先级高于同 `(origin, size)` 的 `[linker.regions.*].cacheable`），可在 `[mpu.regions.<name>]` 中声明：
+
+```toml
+[mpu.regions.ram_d2]
+origin = 0x30000000
+size = 32768            # 2 的幂（32 B .. 4 GB），且 origin 须按 size 对齐
+cacheable = false
+bufferable = false
+shareable = false
+exec = false
+access = "full"         # "full" | "ro" | "none"
+```
+
+- Cortex-M7 最多 16 个区域，Cortex-M3/M4/M33 最多 8 个区域；Cortex-M0/M0+ 不支持 MPU 配置。
+- 统一采用 `MPU_TEX_LEVEL1`（Normal 内存），生成 `__attribute__((weak)) void board_mpu_init(void)`。
+
+---
+
+## 7. `[peripherals.*]` 与 DMA 配置
 
 ### 5.1 GPIO / EXTI (`[peripherals.gpio.<name>]`)
 
@@ -250,11 +276,13 @@ channels = { 4 = "PC4", 15 = "PA3" } # 多通道自动开启 Scan 与 NbrOfConve
 mode = "circular"       # H7 自动设置 ADC_CONVERSIONDATA_DMA_CIRCULAR / _DMA_ONESHOT
 ```
 
-> **用户态异常与黑匣子接管**：生成的 `Error_Handler()`、`board_pre_init()` 与 `stm32_it.c` 中的系统异常/Fault 处理函数（`NMI`/`HardFault`/`MemManage`/`BusFault`/`UsageFault`/`DebugMon`）均为 `__attribute__((weak))`，业务代码可直接定义强符号接管。
+> **分级初始化与最小化 Bring-up**：`board_config.h` 暴露 `board_core_init()`（MPU → `board_pre_init()` → NOLOAD 清零 → 缓存 → `HAL_Init()` → `SystemClock_Config()`）、分类初始化（`board_gpio_init()`、`board_dma_init()`、`board_{uart,spi,i2c,tim,can,adc}_init()`）以及单实例初始化（如 `board_init_usart1()`、`board_init_fdcan1()`）。DMA 控制器时钟与 NVIC 中断已内聚至对应外设的 `HAL_*_MspInit()`，最小化测试只需调用 `board_core_init()` + 所需外设的 `board_init_<inst>()`，不会开启无关外设中断。`board_init()` 本身亦为 `__attribute__((weak))`。
+>
+> **用户态异常与黑匣子接管**：生成的 `Error_Handler()`、`board_pre_init()`、`board_mpu_init()`、`board_zero_noload_sections()`、`board_init()` 与 `stm32_it.c` 中的系统异常/Fault 处理函数（`NMI`/`HardFault`/`MemManage`/`BusFault`/`UsageFault`/`DebugMon`）均为 `__attribute__((weak))`，业务代码可直接定义强符号接管。
 
 ---
 
-## 7. `[build]` / `[flash]` / `[monitor]`
+## 8. `[build]` / `[flash]` / `[monitor]`
 
 ```toml
 [build]
@@ -262,7 +290,7 @@ preset = "Debug"
 extra_cflags = []
 extra_defines = []
 use_printf_float = false
-heap_size = 0x400
+# heap_size = 0x400     # 省略时：freertos 默认 0x0，裸机默认 0x400
 stack_size = 0x1000
 
 [flash]

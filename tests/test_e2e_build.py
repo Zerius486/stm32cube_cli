@@ -229,6 +229,9 @@ int main(void)
     assert (proj / "stm32.lock").is_file()
     assert (proj / "generated" / ".stm32_stamp").is_file()
     assert (proj / "generated" / "stm32.schema.json").is_file()
+    gen_cmake = (proj / "generated" / "stm32_generated.cmake").read_text(encoding="utf-8")
+    assert "${STM32CUBE_CLI_PACKS_DIR}" in gen_cmake
+    assert str(Path.home()) not in gen_cmake
 
     res2 = generate_project(proj)
     assert res2.files_written == []
@@ -251,6 +254,11 @@ int main(void)
     assert " T Error_Handler\n" in nm_out
     assert " T HardFault_Handler\n" in nm_out
     assert " W _write\n" in nm_out
+    assert " W board_mpu_init\n" in nm_out
+    assert " W board_zero_noload_sections\n" in nm_out
+    assert " T board_core_init\n" in nm_out
+    assert " T board_init_usart1\n" in nm_out
+    assert " T board_init_fdcan1\n" in nm_out
     assert (proj / "compile_commands.json").exists()
 
     # Editing stm32.toml triggers automatic regeneration during run_build without manual gen
@@ -445,3 +453,101 @@ def test_f103_e2e_bluepill_preset(tmp_path: Path) -> None:
     )
     build = run_build(proj, preset="Debug", offline=True)
     assert build.elf_path.is_file()
+
+
+@pytest.mark.skipif(not _h7_e2e_ready(), reason="arm-none-eabi-gcc/cmake/ninja or cached H7 pack not available")
+def test_h723_e2e_minimal_bringup_and_multitarget_output_name(tmp_path: Path) -> None:
+    proj = tmp_path / "h7_multi"
+    init_project(proj, name="h7_multi", mcu="STM32H723VG", clock_source="hse", hse_hz=25_000_000, sysclk_hz=480_000_000)
+
+    (proj / "stm32.toml").write_text(
+        """
+[project]
+name = "h7_multi"
+mcu = "STM32H723VG"
+
+[clock]
+source = "hse"
+hse_hz = 25000000
+sysclk_hz = 480000000
+
+[linker]
+primary_ram = "AXISRAM"
+
+[linker.regions.RAM_D2]
+origin = 0x30000000
+size = 32768
+kind = "ram"
+cacheable = false
+
+[linker.sections.dma_buffer]
+region = "RAM_D2"
+align = 32
+noload = true
+zero_init = true
+
+[peripherals.uart.USART1]
+baud = 921600
+tx = "PA9"
+rx = "PA10"
+irq = true
+
+[peripherals.uart.USART1.dma.rx]
+mode = "circular"
+
+[peripherals.can.FDCAN1]
+tx = "PD1"
+rx = "PD0"
+baud = 1000000
+irq = true
+""",
+        encoding="utf-8",
+    )
+
+    demos_dir = proj / "demos"
+    demos_dir.mkdir()
+    (demos_dir / "demo_uart1.c").write_text(
+        """
+#include "board_config.h"
+
+__attribute__((section(".dma_buffer"))) static uint8_t g_rx_buf[32];
+
+int main(void)
+{
+    board_core_init();
+    board_init_usart1();
+    (void)g_rx_buf;
+    while (1) {}
+}
+""",
+        encoding="utf-8",
+    )
+
+    cmake_path = proj / "CMakeLists.txt"
+    cmake_path.write_text(
+        cmake_path.read_text(encoding="utf-8")
+        + "\nadd_executable(demo_uart1 demos/demo_uart1.c)\n"
+        + "stm32_configure_target(demo_uart1)\n",
+        encoding="utf-8",
+    )
+
+    chk = check_project(proj, offline=True)
+    assert chk.warnings == []
+
+    build = run_build(proj, preset="Debug", offline=True)
+    assert build.elf_path.name == "h7_multi.elf"
+    build_dir = build.elf_path.parent
+    for ext in ("elf", "bin", "hex", "map"):
+        assert (build_dir / f"demo_uart1.{ext}").is_file()
+
+    demo_nm = subprocess.run(
+        ["arm-none-eabi-nm", str(build_dir / "demo_uart1.elf")],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert " T board_core_init\n" in demo_nm
+    assert " T board_init_usart1\n" in demo_nm
+    assert " W board_mpu_init\n" in demo_nm
+    assert " W board_zero_noload_sections\n" in demo_nm
+    assert "board_init_fdcan1" not in demo_nm

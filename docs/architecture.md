@@ -51,7 +51,7 @@ flowchart LR
 | 芯片数据库 | `src/stm32cube_cli/chip_db.py` | 芯片 JSON 拉取解析、Cortex-M 编译参数映射、引脚 AF 检查、DMA 校验与自动分配 |
 | 官方固件包管理 | `src/stm32cube_cli/packs.py` | 模块化 ST HAL/CMSIS 拉取、CMSIS 设备宏匹配、启动汇编中断向量大小写提取 |
 | 时钟树求解器 | `src/stm32cube_cli/clock_solver.py` | H7 / F4 / G4 / F1 PLL 与总线分频自动求解，支持手工参数覆盖与 HSI 回落 |
-| 代码与链接生成 | `src/stm32cube_cli/generator.py` | 渲染 `generated/` 下 C/H/LD/CMake 文件并裁剪 `hal_conf.h` |
+| 代码与链接生成 | `src/stm32cube_cli/generator.py` | 渲染 `generated/` 下 C/H/LD/CMake 文件（含可重定位 `${STM32CUBE_CLI_PACKS_DIR}`、声明式 MPU/NOLOAD 清零、分级单外设初始化接口与多目标 `OUTPUT_NAME`）并裁剪 `hal_conf.h` |
 | `.ioc` 迁移器 | `src/stm32cube_cli/ioc_importer.py` | 解析 CubeMX `.ioc` 为 `stm32.toml` 并汇总需手工接管项 |
 | 构建与体积分析 | `src/stm32cube_cli/builder.py`, `size_analyzer.py` | CMake/Ninja 预设编译、ELF 分区占用解析、Top 符号与 `.map` 贡献统计 |
 | 烧录与串口 ISP | `src/stm32cube_cli/flasher.py`, `uart_isp.py` | `probe-rs` / `openocd` / `pyocd` / `dfu-util` 适配与纯 Python AN3155 串口 Bootloader 客户端 |

@@ -13,7 +13,7 @@
 - **彻底脱离 Cube 套件**：无需安装庞大的 STM32CubeMX / STM32CubeCLT，通过模块化方式直接按需缓存 ST 官方仓库（`cmsis-core`、`cmsis-device-<series>`、`stm32<series>xx-hal-driver`），并通过 `stm32.lock` 锁定精确版本实现可复现构建。
 - **芯片元数据驱动校验**：基于 [`embassy-rs/stm32-data-generated`](https://github.com/embassy-rs/stm32-data-generated) 芯片 JSON 自动验证引脚复用（AF）、引脚冲突、DMA Stream/DMAMUX 合法性，支持离线缓存运行。
 - **生成与业务物理隔离**：`stm32 gen` 仅输出到 `generated/`（裁剪后的 `hal_conf.h`、`linker.ld`、时钟树、外设/DMA 初始化、`hal_timebase_tim.c`、`stm32_generated.cmake`），永远不覆写 `src/`，告别 `USER CODE BEGIN/END`。
-- **声明式进阶能力**：内置 H7/F4/G4/F1 自动 PLL 求解、`TIM.freq_hz` / `SPI.max_freq_hz` 物理量求解、1 行 `[console]` 串口/ITM `printf` 重定向、DMA/DMAMUX 自动分配与冲突检查、FreeRTOS 专用硬件定时器 HAL 时基、自定义链接段与 JSON Schema 补全（`stm32 schema`）。
+- **声明式进阶能力**：内置 H7/F4/G4/F1 自动 PLL 求解、`TIM.freq_hz` / `SPI.max_freq_hz` 物理量求解、1 行 `[console]` 串口/ITM `printf` 重定向、DMA/DMAMUX 自动分配与冲突检查、FreeRTOS 专用硬件定时器 HAL 时基（默认零 `_Min_Heap_Size`）、自定义链接段冷启动清零（`zero_init = true`）、声明式 `[mpu]` / `cacheable` 与 H7 D-Cache+DMA 审计、分级单外设初始化接口（`board_core_init()` + `board_init_<inst>()`）、可重定位 `${STM32CUBE_CLI_PACKS_DIR}`、灵活多目标 `OUTPUT_NAME` 与 JSON Schema 补全（`stm32 schema`）。
 - **高频开发闭环**：内置 `stm32 run`（按需生成 → 构建 → 烧录 → 串口/RTT 日志监视）、`stm32 clean`、8 块常用开发板预设（`--board`）、构建后 Flash/RAM 增量条、离线模式与 GitHub 镜像支持。
 - **CubeMX `.ioc` 一次性迁移**：`stm32 import-ioc` 自动将已有 `.ioc` 转换为干净的 `stm32.toml` 并报告未自动覆盖项，便于存量工程平滑去 Cube 化。
 - **现成 CMake 工程零配置兼容**：无需 `stm32.toml`，`build` / `size` / `flash` / `reset` / `erase` / `monitor` / `debug` 可直接在现有 CMake STM32 工程中工作。
