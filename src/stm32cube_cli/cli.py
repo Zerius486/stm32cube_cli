@@ -36,6 +36,8 @@ from stm32cube_cli.config import (
     LinkerRegionConfig,
     LinkerSectionConfig,
     MonitorConfig,
+    MpuConfig,
+    MpuRegionConfig,
     PeripheralDmaConfig,
     PeripheralsConfig,
     ProjectConfig,
@@ -94,6 +96,8 @@ _CONFIG_MODELS_BY_LOC: dict[str, type[BaseModel]] = {
     "linker": LinkerConfig,
     "linker.regions.*": LinkerRegionConfig,
     "linker.sections.*": LinkerSectionConfig,
+    "mpu": MpuConfig,
+    "mpu.regions.*": MpuRegionConfig,
     "peripherals": PeripheralsConfig,
     "peripherals.gpio.*": GpioPinConfig,
     "peripherals.uart.*": UartConfig,
@@ -133,6 +137,10 @@ def _known_fields_for_loc(parent_loc: tuple[object, ...]) -> list[str]:
         return list(model.model_fields.keys()) if model else []
     if len(parts) == 3 and parts[0] == "linker":
         pat = f"linker.{parts[1]}.*"
+        model = _CONFIG_MODELS_BY_LOC.get(pat)
+        return list(model.model_fields.keys()) if model else []
+    if len(parts) == 3 and parts[0] == "mpu":
+        pat = f"mpu.{parts[1]}.*"
         model = _CONFIG_MODELS_BY_LOC.get(pat)
         return list(model.model_fields.keys()) if model else []
     return []

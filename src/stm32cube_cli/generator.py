@@ -664,6 +664,99 @@ def generate_project(
     )
 
 
+def _mpu_region_size_macro(size: int) -> str:
+    """Convert a power-of-2 MPU region byte size (32..4GB) into ST HAL MPU_REGION_SIZE_*."""
+    if size < 32 or size > (1 << 32) or (size & (size - 1)) != 0:
+        raise ValueError(
+            f"MPU region size {size} (0x{size:X}) must be a power of 2 between 32 B and 4 GB"
+        )
+    if size < 1024:
+        return f"MPU_REGION_SIZE_{size}B"
+    if size < 1024 * 1024:
+        return f"MPU_REGION_SIZE_{size // 1024}KB"
+    if size < 1024 * 1024 * 1024:
+        return f"MPU_REGION_SIZE_{size // (1024 * 1024)}MB"
+    return f"MPU_REGION_SIZE_{size // (1024 * 1024 * 1024)}GB"
+
+
+def _resolve_mpu_regions(chip: ChipInfo, config: Stm32Config) -> list[dict[str, Any]]:
+    """Merge linker.regions.*.cacheable hints with explicit mpu.regions.* declarations."""
+    access_map = {
+        "full": "MPU_REGION_FULL_ACCESS",
+        "ro": "MPU_REGION_PRIV_RO_URO",
+        "none": "MPU_REGION_NO_ACCESS",
+    }
+    by_range: dict[tuple[int, int], dict[str, Any]] = {}
+
+    for reg_name, reg_cfg in config.linker.regions.items():
+        if reg_cfg.cacheable is None:
+            continue
+        if reg_cfg.kind != "ram":
+            raise ValueError(
+                f"linker.regions.{reg_name}.cacheable is only supported on RAM regions (got kind='{reg_cfg.kind}')"
+            )
+        by_range[(reg_cfg.origin, reg_cfg.size)] = {
+            "name": reg_name,
+            "origin": reg_cfg.origin,
+            "size": reg_cfg.size,
+            "cacheable": reg_cfg.cacheable,
+            "bufferable": reg_cfg.cacheable,
+            "shareable": False,
+            "exec": False,
+            "access": "full",
+        }
+
+    for reg_name, mpu_cfg in config.mpu.regions.items():
+        by_range[(mpu_cfg.origin, mpu_cfg.size)] = {
+            "name": reg_name,
+            "origin": mpu_cfg.origin,
+            "size": mpu_cfg.size,
+            "cacheable": mpu_cfg.cacheable,
+            "bufferable": mpu_cfg.bufferable,
+            "shareable": mpu_cfg.shareable,
+            "exec": mpu_cfg.exec,
+            "access": mpu_cfg.access,
+        }
+
+    if not by_range:
+        return []
+
+    core = chip.core_name.lower()
+    if core in ("cm0", "cm0p"):
+        raise ValueError(f"MPU configuration is not supported on {chip.name} ({chip.core_name})")
+
+    max_regions = 16 if core == "cm7" else 8
+    if len(by_range) > max_regions:
+        raise ValueError(
+            f"Configured {len(by_range)} MPU regions, exceeding {chip.name} ({chip.core_name}) limit of {max_regions}"
+        )
+
+    resolved: list[dict[str, Any]] = []
+    for idx, entry in enumerate(by_range.values()):
+        origin = int(entry["origin"])
+        size = int(entry["size"])
+        size_macro = _mpu_region_size_macro(size)
+        if origin % size != 0:
+            raise ValueError(
+                f"MPU region '{entry['name']}' base 0x{origin:08X} is not aligned to its size {size} (0x{size:X})"
+            )
+        resolved.append(
+            {
+                "number": idx,
+                "name": entry["name"],
+                "origin": origin,
+                "size": size,
+                "size_macro": size_macro,
+                "cacheable": bool(entry["cacheable"]),
+                "bufferable": bool(entry["bufferable"]),
+                "shareable": bool(entry["shareable"]),
+                "exec": bool(entry["exec"]),
+                "access_macro": access_map[str(entry["access"])],
+            }
+        )
+    return resolved
+
+
 def _resolve_linker_layout(
     chip: ChipInfo,
     config: Stm32Config,
@@ -720,26 +813,32 @@ def _resolve_linker_layout(
 
     extra_rams = [r for r in ram_pool if r.name != primary_ram.name]
 
-    region_lookup: dict[str, str] = {
-        "FLASH": "FLASH",
-        "RAM": "RAM",
-        primary_ram.name.upper(): "RAM",
+    region_lookup: dict[str, tuple[str, MemoryRegion]] = {
+        "FLASH": ("FLASH", primary_flash),
+        "RAM": ("RAM", primary_ram),
+        primary_ram.name.upper(): ("RAM", primary_ram),
     }
     for f in extra_flashes:
-        region_lookup[f.name.upper()] = f.name
+        region_lookup[f.name.upper()] = (f.name, f)
     for r in extra_rams:
-        region_lookup[r.name.upper()] = r.name
+        region_lookup[r.name.upper()] = (r.name, r)
 
     custom_sections: list[dict[str, Any]] = []
     for sec_name, sec_cfg in linker.sections.items():
         clean_sec = sec_name.strip().lstrip(".")
-        target_reg = region_lookup.get(sec_cfg.region.strip().upper())
-        if target_reg is None:
+        matched = region_lookup.get(sec_cfg.region.strip().upper())
+        if matched is None:
             avail = ", ".join(
                 sorted({"FLASH", "RAM", primary_ram.name, *(f.name for f in extra_flashes), *(r.name for r in extra_rams)})
             )
             raise ValueError(
                 f"Linker section '.{clean_sec}' references unknown region '{sec_cfg.region}'. Available: {avail}"
+            )
+        target_reg, reg_obj = matched
+        if sec_cfg.zero_init and reg_obj.kind != "ram":
+            raise ValueError(
+                f"Linker section '.{clean_sec}' sets zero_init=true on non-RAM region '{target_reg}'; "
+                f"zero_init is only supported on RAM regions."
             )
         custom_sections.append(
             {
@@ -748,6 +847,10 @@ def _resolve_linker_layout(
                 "region": target_reg,
                 "align": sec_cfg.align,
                 "noload": sec_cfg.noload,
+                "zero_init": sec_cfg.zero_init,
+                "region_origin": reg_obj.address,
+                "region_size": reg_obj.size,
+                "region_kind": reg_obj.kind,
             }
         )
 
@@ -854,8 +957,19 @@ def _build_template_context(
         nvic_priorities[key] = (priority, owner)
         nvic_summary.append((priority, f"{irq_base}_IRQn", owner))
 
-    # Linker regions & custom sections
+    # Linker regions, custom sections & MPU
     primary_flash, extra_flashes, primary_ram, extra_rams, custom_sections = _resolve_linker_layout(chip, config)
+    mpu_regions = _resolve_mpu_regions(chip, config)
+    zero_init_sections = [s for s in custom_sections if s["zero_init"]]
+    zero_init_needs_h7_d2_clk = series == "h7" and any(
+        s["region_origin"] < 0x30048000 and (s["region_origin"] + s["region_size"]) > 0x30000000
+        for s in zero_init_sections
+    )
+    effective_heap = (
+        (0 if config.hal.rtos == "freertos" else 0x400)
+        if config.build.heap_size is None
+        else config.build.heap_size
+    )
 
     # HAL Timebase
     tb_upper = config.hal.timebase.strip().upper()
@@ -1386,6 +1500,33 @@ def _build_template_context(
         console_mode = "uart"
         console_uart_handle = matched_uart["handle"]
 
+    if series == "h7" and config.hal.enable_dcache:
+        non_cacheable_ranges = [
+            (r["origin"], r["origin"] + r["size"]) for r in mpu_regions if not r["cacheable"]
+        ]
+        if dma_ctx_list and not non_cacheable_ranges:
+            warnings.append(
+                "H7 D-Cache is enabled with active DMA channels, but no non-cacheable MPU region is declared. "
+                "Add cacheable = false on a DMA SRAM region in [linker.regions.*] (or declare [mpu.regions.*]) "
+                "or set [hal].enable_dcache = false to prevent cache-coherency corruption."
+            )
+        for sec in custom_sections:
+            if "dma" not in sec["name"].lower() or sec["region_kind"] != "ram":
+                continue
+            s_start = sec["region_origin"]
+            s_end = s_start + sec["region_size"]
+            in_tcm = (0x20000000 <= s_start and s_end <= 0x20020000) or (
+                0x00000000 <= s_start and s_end <= 0x00010000
+            )
+            if in_tcm:
+                continue
+            covered = any(lo <= s_start and s_end <= hi for lo, hi in non_cacheable_ranges)
+            if not covered:
+                warnings.append(
+                    f"DMA section '.{sec['name']}' in region '{sec['region']}' "
+                    f"(0x{s_start:08X}..0x{s_end:08X}) is not covered by a non-cacheable MPU region while D-Cache is enabled."
+                )
+
     nvic_summary.sort(key=lambda item: (item[0], item[1], item[2]))
 
     return {
@@ -1412,7 +1553,12 @@ def _build_template_context(
         "primary_ram": primary_ram,
         "extra_rams": extra_rams,
         "custom_sections": custom_sections,
-        "heap_size_hex": f"0x{config.build.heap_size:X}",
+        "mpu_regions": mpu_regions,
+        "zero_init_sections": zero_init_sections,
+        "zero_init_needs_h7_d2_clk": zero_init_needs_h7_d2_clk,
+        "enable_icache": config.hal.enable_icache,
+        "enable_dcache": config.hal.enable_dcache,
+        "heap_size_hex": f"0x{effective_heap:X}",
         "stack_size_hex": f"0x{config.build.stack_size:X}",
         "gpio_ports_to_enable": sorted(gpio_ports),
         "gpios": gpios,

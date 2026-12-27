@@ -196,3 +196,58 @@ def test_spi_tim_mutual_exclusion_and_schema_export() -> None:
     schema = export_json_schema()
     assert schema["$schema"] == "https://json-schema.org/draft/2020-12/schema"
     assert "console" in schema["properties"]
+    assert "mpu" in schema["properties"]
+
+
+def test_mpu_cache_zero_init_and_heap_config() -> None:
+    from stm32cube_cli.cli import _format_config_error
+    from stm32cube_cli.config import Stm32Config
+
+    cfg = Stm32Config.model_validate(
+        {
+            "project": {"name": "h7_mpu", "mcu": "STM32H723VG"},
+            "clock": {"source": "hse", "hse_hz": 25_000_000},
+            "hal": {"rtos": "freertos", "enable_icache": True, "enable_dcache": False},
+            "linker": {
+                "regions": {
+                    "RAM_D2": {"origin": 0x30000000, "size": 32768, "kind": "ram", "cacheable": False},
+                },
+                "sections": {
+                    "dma_buffer": {"region": "RAM_D2", "align": 32, "noload": True, "zero_init": True},
+                },
+            },
+            "mpu": {
+                "regions": {
+                    "qspi_nc": {
+                        "origin": 0x90000000,
+                        "size": 1024 * 1024,
+                        "cacheable": False,
+                        "bufferable": False,
+                        "shareable": True,
+                        "exec": False,
+                        "access": "ro",
+                    }
+                }
+            },
+        }
+    )
+    assert cfg.build.heap_size is None
+    assert cfg.hal.enable_dcache is False
+    assert cfg.linker.regions["RAM_D2"].cacheable is False
+    assert cfg.linker.sections["dma_buffer"].zero_init is True
+    assert cfg.mpu.regions["qspi_nc"].access == "ro"
+
+    with pytest.raises(ValidationError) as exc_info:
+        Stm32Config.model_validate(
+            {
+                "project": {"name": "bad_mpu", "mcu": "STM32H723VG"},
+                "clock": {"source": "hsi"},
+                "mpu": {
+                    "regions": {
+                        "r0": {"origin": 0x30000000, "size": 32768, "cachable": False},
+                    }
+                },
+            }
+        )
+    formatted = _format_config_error(exc_info.value)
+    assert "cacheable" in formatted

@@ -679,15 +679,76 @@ void HAL_ADC_MspInit(ADC_HandleTypeDef *hadc)
 }
 {% endif %}
 
+{% if mpu_regions %}
+__attribute__((weak)) void board_mpu_init(void)
+{
+    MPU_Region_InitTypeDef MPU_InitStruct = {0};
+
+    HAL_MPU_Disable();
+{% for r in mpu_regions %}
+    /* Region {{ r.number }}: {{ r.name }} */
+    MPU_InitStruct.Enable = MPU_REGION_ENABLE;
+    MPU_InitStruct.Number = MPU_REGION_NUMBER{{ r.number }};
+    MPU_InitStruct.BaseAddress = 0x{{ "%08X" | format(r.origin) }}U;
+    MPU_InitStruct.Size = {{ r.size_macro }};
+    MPU_InitStruct.SubRegionDisable = 0x00U;
+    MPU_InitStruct.TypeExtField = MPU_TEX_LEVEL1;
+    MPU_InitStruct.AccessPermission = {{ r.access_macro }};
+    MPU_InitStruct.DisableExec = {{ "MPU_INSTRUCTION_ACCESS_ENABLE" if r.exec else "MPU_INSTRUCTION_ACCESS_DISABLE" }};
+    MPU_InitStruct.IsShareable = {{ "MPU_ACCESS_SHAREABLE" if r.shareable else "MPU_ACCESS_NOT_SHAREABLE" }};
+    MPU_InitStruct.IsCacheable = {{ "MPU_ACCESS_CACHEABLE" if r.cacheable else "MPU_ACCESS_NOT_CACHEABLE" }};
+    MPU_InitStruct.IsBufferable = {{ "MPU_ACCESS_BUFFERABLE" if r.bufferable else "MPU_ACCESS_NOT_BUFFERABLE" }};
+    HAL_MPU_ConfigRegion(&MPU_InitStruct);
+{% endfor %}
+    HAL_MPU_Enable(MPU_PRIVILEGED_DEFAULT);
+}
+{% endif %}
+
+{% if zero_init_sections %}
+__attribute__((weak)) void board_zero_noload_sections(void)
+{
+{% for s in zero_init_sections %}
+    extern uint8_t _s{{ s.sym }}[];
+    extern uint8_t _e{{ s.sym }}[];
+{% endfor %}
+{% if zero_init_needs_h7_d2_clk %}
+#ifdef __HAL_RCC_D2SRAM1_CLK_ENABLE
+    __HAL_RCC_D2SRAM1_CLK_ENABLE();
+#endif
+#ifdef __HAL_RCC_D2SRAM2_CLK_ENABLE
+    __HAL_RCC_D2SRAM2_CLK_ENABLE();
+#endif
+#ifdef __HAL_RCC_D2SRAM3_CLK_ENABLE
+    __HAL_RCC_D2SRAM3_CLK_ENABLE();
+#endif
+{% endif %}
+{% for s in zero_init_sections %}
+    for (uint8_t *p = _s{{ s.sym }}; p < _e{{ s.sym }}; ++p)
+    {
+        *p = 0U;
+    }
+{% endfor %}
+    __DSB();
+}
+{% endif %}
+
 __attribute__((weak)) void board_pre_init(void)
 {
 }
 
 void board_init(void)
 {
+{% if mpu_regions %}
+    board_mpu_init();
+{% endif %}
     board_pre_init();
-{% if series == "h7" %}
+{% if zero_init_sections %}
+    board_zero_noload_sections();
+{% endif %}
+{% if series == "h7" and enable_icache %}
     SCB_EnableICache();
+{% endif %}
+{% if series == "h7" and enable_dcache %}
     SCB_EnableDCache();
 {% endif %}
     HAL_Init();

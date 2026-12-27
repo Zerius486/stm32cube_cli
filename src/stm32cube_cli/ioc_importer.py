@@ -192,12 +192,16 @@ def render_stm32_toml(cfg: Stm32Config) -> str:
             lines.append(f"origin = 0x{rcfg.origin:08X}")
             lines.append(f"size = {rcfg.size}")
             lines.append(f"kind = {_toml_str(rcfg.kind)}")
+            if rcfg.cacheable is not None:
+                lines.append(f"cacheable = {'true' if rcfg.cacheable else 'false'}")
         for sname, scfg in cfg.linker.sections.items():
             lines.append("")
             lines.append(f"[linker.sections.{sname}]")
             lines.append(f"region = {_toml_str(scfg.region)}")
             lines.append(f"align = {scfg.align}")
             lines.append(f"noload = {'true' if scfg.noload else 'false'}")
+            if scfg.zero_init:
+                lines.append("zero_init = true")
         lines.append("")
 
     def _emit_dma_block(prefix: str, d: DmaChannelConfig) -> None:
@@ -348,7 +352,8 @@ def render_stm32_toml(cfg: Stm32Config) -> str:
     lines.append("[build]")
     lines.append(f"preset = {_toml_str(cfg.build.preset)}")
     lines.append(f"use_printf_float = {'true' if cfg.build.use_printf_float else 'false'}")
-    lines.append(f"heap_size = 0x{cfg.build.heap_size:X}")
+    if cfg.build.heap_size is not None:
+        lines.append(f"heap_size = 0x{cfg.build.heap_size:X}")
     lines.append(f"stack_size = 0x{cfg.build.stack_size:X}")
     lines.append("")
 

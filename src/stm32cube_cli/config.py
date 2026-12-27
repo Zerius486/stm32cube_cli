@@ -292,7 +292,7 @@ class BuildConfig(_StrictModel):
     extra_cflags: list[str] = Field(default_factory=list)
     extra_defines: list[str] = Field(default_factory=list)
     use_printf_float: bool = False
-    heap_size: int = Field(default=0x400, ge=0)
+    heap_size: int | None = Field(default=None, ge=0)
     stack_size: int = Field(default=0x1000, ge=256)
 
 
@@ -309,11 +309,13 @@ class FlashConfig(_StrictModel):
 
 
 class HalConfig(_StrictModel):
-    """HAL timebase and RTOS integration settings."""
+    """HAL timebase, cache, and RTOS integration settings."""
 
     timebase: str = "SysTick"
     timebase_irq_priority: int = Field(default=15, ge=0, le=15)
     rtos: Literal["none", "freertos"] = "none"
+    enable_icache: bool = True
+    enable_dcache: bool = True
 
 
 class LinkerRegionConfig(_StrictModel):
@@ -322,6 +324,7 @@ class LinkerRegionConfig(_StrictModel):
     origin: int = Field(ge=0)
     size: int = Field(gt=0)
     kind: Literal["ram", "flash"] = "ram"
+    cacheable: bool | None = None
 
 
 class LinkerSectionConfig(_StrictModel):
@@ -330,6 +333,25 @@ class LinkerSectionConfig(_StrictModel):
     region: str = Field(min_length=1)
     align: int = Field(default=4, ge=1)
     noload: bool = True
+    zero_init: bool = False
+
+
+class MpuRegionConfig(_StrictModel):
+    """Declarative ARM Cortex-M MPU region configuration."""
+
+    origin: int = Field(ge=0)
+    size: int = Field(gt=0)
+    cacheable: bool = False
+    bufferable: bool = False
+    shareable: bool = False
+    exec: bool = False
+    access: Literal["full", "ro", "none"] = "full"
+
+
+class MpuConfig(_StrictModel):
+    """MPU region declarations."""
+
+    regions: dict[str, MpuRegionConfig] = Field(default_factory=dict)
 
 
 class LinkerConfig(_StrictModel):
@@ -356,6 +378,7 @@ class Stm32Config(_StrictModel):
     console: ConsoleConfig = Field(default_factory=ConsoleConfig)
     hal: HalConfig = Field(default_factory=HalConfig)
     linker: LinkerConfig = Field(default_factory=LinkerConfig)
+    mpu: MpuConfig = Field(default_factory=MpuConfig)
     peripherals: PeripheralsConfig = Field(default_factory=PeripheralsConfig)
     build: BuildConfig = Field(default_factory=BuildConfig)
     flash: FlashConfig = Field(default_factory=FlashConfig)

@@ -325,3 +325,257 @@ def test_multi_flash_regions_and_overlap_error(tmp_path: Path) -> None:
             system_c=tmp_path / "system.c",
             hal_sources=[],
         )
+
+
+def test_zero_init_mpu_cache_audit_and_freertos_heap(tmp_path: Path) -> None:
+    chip = _make_h7_chip()
+    packs = SeriesPacks(
+        series="h7",
+        cmsis_core_dir=tmp_path,
+        cmsis_core_include=tmp_path,
+        cmsis_device_dir=tmp_path,
+        cmsis_device_include=tmp_path,
+        hal_driver_dir=tmp_path,
+        hal_driver_include=tmp_path,
+        hal_driver_src=tmp_path,
+        cmsis_core_version="v5.9.0",
+        cmsis_device_version="v1.10.8",
+        hal_driver_version="v1.11.7",
+    )
+    env = _jinja_env()
+
+    # 1) Full H7 D2 non-cacheable + zero_init + FreeRTOS default heap = 0x0
+    cfg_ok = Stm32Config.model_validate(
+        {
+            "project": {"name": "h7_safe", "mcu": "STM32H723VG"},
+            "clock": {"source": "hse", "hse_hz": 25_000_000},
+            "hal": {"rtos": "freertos", "timebase": "TIM6"},
+            "linker": {
+                "primary_ram": "AXISRAM",
+                "regions": {
+                    "RAM_D2": {"origin": 0x30000000, "size": 32768, "kind": "ram", "cacheable": False},
+                },
+                "sections": {
+                    "dma_buffer": {"region": "RAM_D2", "align": 32, "noload": True, "zero_init": True},
+                },
+            },
+            "peripherals": {
+                "uart": {"USART1": {"tx": "PA9", "rx": "PA10", "dma": {"rx": {"mode": "circular"}}}}
+            },
+        }
+    )
+    ctx_ok = _build_template_context(
+        config=cfg_ok,
+        chip=chip,
+        clock=solve_clock(chip, cfg_ok.clock),
+        packs=packs,
+        cmsis_macro="STM32H723xx",
+    )
+    assert ctx_ok["warnings"] == []
+    assert ctx_ok["heap_size_hex"] == "0x0"
+
+    periph_c = env.get_template("board_periph.c.j2").render(**ctx_ok)
+    header_h = env.get_template("board_config.h.j2").render(**ctx_ok)
+    ld = env.get_template("linker.ld.j2").render(**ctx_ok)
+    assert "_Min_Heap_Size = 0x0;" in ld
+    assert "void board_mpu_init(void);" in header_h
+    assert "void board_zero_noload_sections(void);" in header_h
+    assert "__attribute__((weak)) void board_mpu_init(void)" in periph_c
+    assert "MPU_REGION_SIZE_32KB" in periph_c
+    assert "MPU_TEX_LEVEL1" in periph_c
+    assert "MPU_ACCESS_NOT_CACHEABLE" in periph_c
+    assert "__HAL_RCC_D2SRAM1_CLK_ENABLE();" in periph_c
+    assert "extern uint8_t _sdma_buffer[];" in periph_c
+    assert "extern uint8_t _edma_buffer[];" in periph_c
+    assert "__DSB();" in periph_c
+
+    init_body = periph_c.split("void board_init(void)", 1)[1]
+    assert (
+        init_body.index("board_mpu_init();")
+        < init_body.index("board_pre_init();")
+        < init_body.index("board_zero_noload_sections();")
+        < init_body.index("SCB_EnableICache();")
+        < init_body.index("SCB_EnableDCache();")
+        < init_body.index("HAL_Init();")
+    )
+
+    # 2) Bare-metal default heap = 0x400; explicit heap overrides FreeRTOS default
+    cfg_bm = Stm32Config.model_validate(
+        {
+            "project": {"name": "bm", "mcu": "STM32H723VG"},
+            "clock": {"source": "hse", "hse_hz": 25_000_000},
+        }
+    )
+    assert _build_template_context(cfg_bm, chip, solve_clock(chip, cfg_bm.clock))["heap_size_hex"] == "0x400"
+
+    cfg_rtos_override = Stm32Config.model_validate(
+        {
+            "project": {"name": "rtos_ovr", "mcu": "STM32H723VG"},
+            "clock": {"source": "hse", "hse_hz": 25_000_000},
+            "hal": {"rtos": "freertos", "timebase": "TIM6"},
+            "build": {"heap_size": 0x800},
+        }
+    )
+    assert (
+        _build_template_context(cfg_rtos_override, chip, solve_clock(chip, cfg_rtos_override.clock))["heap_size_hex"]
+        == "0x800"
+    )
+
+    # 3) Explicit [mpu.regions.*] overrides matching [linker.regions.*].cacheable
+    cfg_override = Stm32Config.model_validate(
+        {
+            "project": {"name": "mpu_ovr", "mcu": "STM32H723VG"},
+            "clock": {"source": "hse", "hse_hz": 25_000_000},
+            "linker": {
+                "regions": {"RAM_D2": {"origin": 0x30000000, "size": 32768, "kind": "ram", "cacheable": False}}
+            },
+            "mpu": {
+                "regions": {
+                    "ram_d2_wb": {
+                        "origin": 0x30000000,
+                        "size": 32768,
+                        "cacheable": True,
+                        "bufferable": True,
+                        "shareable": True,
+                        "access": "ro",
+                    }
+                }
+            },
+        }
+    )
+    ctx_ovr = _build_template_context(cfg_override, chip, solve_clock(chip, cfg_override.clock))
+    assert len(ctx_ovr["mpu_regions"]) == 1
+    assert ctx_ovr["mpu_regions"][0]["name"] == "ram_d2_wb"
+    assert ctx_ovr["mpu_regions"][0]["cacheable"] is True
+    assert ctx_ovr["mpu_regions"][0]["access_macro"] == "MPU_REGION_PRIV_RO_URO"
+
+    # 4) Missing non-cacheable MPU emits both general DMA and targeted .dma_buffer warnings
+    cfg_warn = Stm32Config.model_validate(
+        {
+            "project": {"name": "h7_warn", "mcu": "STM32H723VG"},
+            "clock": {"source": "hse", "hse_hz": 25_000_000},
+            "linker": {
+                "regions": {"RAM_D2": {"origin": 0x30000000, "size": 32768, "kind": "ram"}},
+                "sections": {"dma_buffer": {"region": "RAM_D2", "align": 32, "noload": True}},
+            },
+            "peripherals": {
+                "uart": {"USART1": {"tx": "PA9", "rx": "PA10", "dma": {"rx": {"mode": "circular"}}}}
+            },
+        }
+    )
+    ctx_warn = _build_template_context(cfg_warn, chip, solve_clock(chip, cfg_warn.clock))
+    assert any("no non-cacheable MPU region is declared" in w for w in ctx_warn["warnings"])
+    assert any(".dma_buffer" in w and "RAM_D2" in w for w in ctx_warn["warnings"])
+
+    # 5) Disabling D-Cache/I-Cache suppresses SCB_Enable*Cache() and warnings
+    cfg_nocache = Stm32Config.model_validate(
+        {
+            "project": {"name": "h7_nc", "mcu": "STM32H723VG"},
+            "clock": {"source": "hse", "hse_hz": 25_000_000},
+            "hal": {"enable_icache": False, "enable_dcache": False},
+            "linker": {
+                "regions": {"RAM_D2": {"origin": 0x30000000, "size": 32768, "kind": "ram"}},
+                "sections": {"dma_buffer": {"region": "RAM_D2", "align": 32, "noload": True}},
+            },
+            "peripherals": {
+                "uart": {"USART1": {"tx": "PA9", "rx": "PA10", "dma": {"rx": {"mode": "circular"}}}}
+            },
+        }
+    )
+    ctx_nc = _build_template_context(cfg_nocache, chip, solve_clock(chip, cfg_nocache.clock))
+    assert ctx_nc["warnings"] == []
+    periph_nc = env.get_template("board_periph.c.j2").render(**ctx_nc)
+    assert "SCB_EnableICache();" not in periph_nc
+    assert "SCB_EnableDCache();" not in periph_nc
+
+    # 6) Validation errors: zero_init on flash, cacheable on flash, bad size/align, cm0, overflow
+    cfg_flash_zi = Stm32Config.model_validate(
+        {
+            "project": {"name": "bad1", "mcu": "STM32H723VG"},
+            "clock": {"source": "hse", "hse_hz": 25_000_000},
+            "linker": {
+                "regions": {
+                    "FLASH": {"origin": 0x08000000, "size": 917504, "kind": "flash"},
+                    "FLASH_PARAM": {"origin": 0x080E0000, "size": 131072, "kind": "flash"},
+                },
+                "sections": {"param_store": {"region": "FLASH_PARAM", "zero_init": True}},
+            },
+        }
+    )
+    with pytest.raises(ValueError, match="zero_init is only supported on RAM regions"):
+        _build_template_context(cfg_flash_zi, chip, solve_clock(chip, cfg_flash_zi.clock))
+
+    cfg_flash_cache = Stm32Config.model_validate(
+        {
+            "project": {"name": "bad2", "mcu": "STM32H723VG"},
+            "clock": {"source": "hse", "hse_hz": 25_000_000},
+            "linker": {
+                "regions": {"FLASH": {"origin": 0x08000000, "size": 917504, "kind": "flash", "cacheable": False}}
+            },
+        }
+    )
+    with pytest.raises(ValueError, match="only supported on RAM regions"):
+        _build_template_context(cfg_flash_cache, chip, solve_clock(chip, cfg_flash_cache.clock))
+
+    cfg_bad_size = Stm32Config.model_validate(
+        {
+            "project": {"name": "bad3", "mcu": "STM32H723VG"},
+            "clock": {"source": "hse", "hse_hz": 25_000_000},
+            "mpu": {"regions": {"r0": {"origin": 0x30000000, "size": 48000}}},
+        }
+    )
+    with pytest.raises(ValueError, match="power of 2"):
+        _build_template_context(cfg_bad_size, chip, solve_clock(chip, cfg_bad_size.clock))
+
+    cfg_bad_align = Stm32Config.model_validate(
+        {
+            "project": {"name": "bad4", "mcu": "STM32H723VG"},
+            "clock": {"source": "hse", "hse_hz": 25_000_000},
+            "mpu": {"regions": {"r0": {"origin": 0x30001000, "size": 32768}}},
+        }
+    )
+    with pytest.raises(ValueError, match="not aligned"):
+        _build_template_context(cfg_bad_align, chip, solve_clock(chip, cfg_bad_align.clock))
+
+    cfg_too_many_cm7 = Stm32Config.model_validate(
+        {
+            "project": {"name": "bad5", "mcu": "STM32H723VG"},
+            "clock": {"source": "hse", "hse_hz": 25_000_000},
+            "mpu": {"regions": {f"r{i}": {"origin": 0x30000000 + i * 1024, "size": 1024} for i in range(17)}},
+        }
+    )
+    with pytest.raises(ValueError, match="limit of 16"):
+        _build_template_context(cfg_too_many_cm7, chip, solve_clock(chip, cfg_too_many_cm7.clock))
+
+    f4_chip = _make_f4_chip()
+    cfg_too_many_cm4 = Stm32Config.model_validate(
+        {
+            "project": {"name": "bad6", "mcu": "STM32F407VG"},
+            "clock": {"source": "hse", "hse_hz": 8_000_000},
+            "mpu": {"regions": {f"r{i}": {"origin": 0x20000000 + i * 1024, "size": 1024} for i in range(9)}},
+        }
+    )
+    with pytest.raises(ValueError, match="limit of 8"):
+        _build_template_context(cfg_too_many_cm4, f4_chip, solve_clock(f4_chip, cfg_too_many_cm4.clock))
+
+    cm0_chip = ChipInfo(
+        name="STM32F030F4",
+        family="STM32F0",
+        line="STM32F030",
+        core_name="cm0",
+        memory_regions=[
+            MemoryRegion("FLASH", "flash", 0x08000000, 16384),
+            MemoryRegion("SRAM", "ram", 0x20000000, 4096),
+        ],
+        peripherals={},
+        interrupts={},
+    )
+    cfg_cm0 = Stm32Config.model_validate(
+        {
+            "project": {"name": "bad7", "mcu": "STM32F030F4"},
+            "clock": {"source": "hsi"},
+            "mpu": {"regions": {"r0": {"origin": 0x20000000, "size": 1024}}},
+        }
+    )
+    with pytest.raises(ValueError, match="not supported"):
+        _build_template_context(cfg_cm0, cm0_chip, solve_clock(cm0_chip, cfg_cm0.clock))

@@ -91,6 +91,7 @@ kind = "flash"
 origin = 0x30000000
 size = 32768
 kind = "ram"
+cacheable = false
 
 [linker.sections.param_store]
 region = "FLASH_PARAM"
@@ -101,6 +102,7 @@ noload = true
 region = "RAM_D2"
 align = 32
 noload = true
+zero_init = true
 
 [peripherals.gpio.led]
 pin = "PC13"
